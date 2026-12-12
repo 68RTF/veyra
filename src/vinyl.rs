@@ -42,20 +42,53 @@ pub(super) fn build(model: &Rc<RefCell<Model>>) -> gtk::DrawingArea {
     });
 
     let timer = Rc::new(RefCell::new(None::<glib::SourceId>));
-    area.connect_unmap({
+    let iconified = Rc::new(Cell::new(false));
+    let window_connected = Rc::new(Cell::new(false));
+    let target_speed = Rc::new(Cell::new(0.0_f64));
+
+    let stop_timer = {
         let timer = timer.clone();
-        move |_| {
+        move || {
             if let Some(source) = timer.borrow_mut().take() {
                 source.remove();
             }
         }
+    };
+
+    area.connect_unmap({
+        let stop_timer = stop_timer.clone();
+        move |_| stop_timer()
     });
+
     let updates = model.borrow().updates.clone();
     let model = model.clone();
-    let target_speed = Rc::new(Cell::new(0.0_f64));
     let widget = area.downgrade();
     updates.listen(&area, move || {
         let Some(area) = widget.upgrade() else { return };
+        if !window_connected.get() {
+            if let Some(window) = area
+                .toplevel()
+                .and_then(|toplevel| toplevel.downcast::<gtk::Window>().ok())
+            {
+                window_connected.set(true);
+                let iconified_state = iconified.clone();
+                let stop_on_iconify = stop_timer.clone();
+                let model_restore = model.clone();
+                window.connect_window_state_event(move |_, event| {
+                    let is_iconified = event
+                        .new_window_state()
+                        .contains(gtk::gdk::WindowState::ICONIFIED);
+                    if iconified_state.replace(is_iconified) != is_iconified {
+                        if is_iconified {
+                            stop_on_iconify();
+                        } else {
+                            model_restore.borrow().updates.request();
+                        }
+                    }
+                    glib::Propagation::Proceed
+                });
+            }
+        }
         let state = model.borrow();
         area.set_visible(state.current.is_some());
         let playing = state
@@ -63,19 +96,26 @@ pub(super) fn build(model: &Rc<RefCell<Model>>) -> gtk::DrawingArea {
             .as_ref()
             .is_some_and(|p| p.has_track() && !p.paused);
         target_speed.set(if playing { TAU / 14.0 } else { 0.0 });
-        if !area.is_mapped() || !animations_enabled() || timer.borrow().is_some() || !playing {
+        if !playing || iconified.get() || !area.is_mapped() || !animations_enabled() {
+            if !playing || iconified.get() || !animations_enabled() {
+                stop_timer();
+            }
+            return;
+        }
+        if timer.borrow().is_some() {
             return;
         }
         let widget = area.downgrade();
         let angle = angle.clone();
         let target = target_speed.clone();
         let running = timer.clone();
+        let iconified_tick = iconified.clone();
         let mut speed = 0.0_f64;
         let mut last = Instant::now();
         let source = glib::timeout_add_local(Duration::from_millis(40), move || {
             let Some(area) = widget
                 .upgrade()
-                .filter(|w| w.is_mapped() && animations_enabled())
+                .filter(|w| w.is_mapped() && animations_enabled() && !iconified_tick.get())
             else {
                 running.borrow_mut().take();
                 return glib::ControlFlow::Break;

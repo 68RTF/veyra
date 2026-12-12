@@ -1,50 +1,48 @@
 use gtk::prelude::*;
 
 const LIGHT: &str = "
-@define-color md_primary #70549f;
+@define-color md_primary #176573;
 @define-color md_on_primary #ffffff;
-@define-color md_primary_container #ebddff;
-@define-color md_on_primary_container #271243;
-@define-color md_secondary_container #e8def5;
-@define-color md_on_secondary_container #261c35;
-@define-color md_tertiary_container #ffd8ea;
-@define-color md_on_tertiary_container #361226;
-@define-color md_surface #fcf8ff;
-@define-color md_surface_low #f4eff8;
-@define-color md_stage #f4eff8;
-@define-color md_glow transparent;
-@define-color md_surface_container #eee8f3;
-@define-color md_surface_high #e7e1ed;
-@define-color md_on_surface #201b27;
-@define-color md_on_surface_variant #494252;
-@define-color md_outline #7c7387;
-@define-color md_outline_variant #cec4d9;
-@define-color md_inverse_surface #332d3a;
-@define-color md_inverse_on_surface #f4eff8;
+@define-color md_primary_container #aaedf9;
+@define-color md_on_primary_container #001f25;
+@define-color md_secondary_container #cde7ed;
+@define-color md_on_secondary_container #0b1f24;
+@define-color md_tertiary_container #dce2ff;
+@define-color md_on_tertiary_container #151b38;
+@define-color md_surface #f5fafb;
+@define-color md_surface_low #edf4f5;
+@define-color md_stage #edf4f5;
+@define-color md_surface_container #e7eef0;
+@define-color md_surface_high #e0e8ea;
+@define-color md_on_surface #161d1f;
+@define-color md_on_surface_variant #3e484b;
+@define-color md_outline #6d797c;
+@define-color md_outline_variant #bdc9cc;
+@define-color md_inverse_surface #2b3234;
+@define-color md_inverse_on_surface #edf4f5;
 @define-color md_error #ba1a1a;
 ";
 
 const DARK: &str = "
-@define-color md_primary #c8b5f8;
-@define-color md_on_primary #342259;
-@define-color md_primary_container #4b3970;
-@define-color md_on_primary_container #ebddff;
-@define-color md_secondary_container #494158;
-@define-color md_on_secondary_container #e8def5;
-@define-color md_tertiary_container #603b4f;
-@define-color md_on_tertiary_container #ffd8ea;
-@define-color md_surface #17151c;
-@define-color md_surface_low #1d1a23;
-@define-color md_stage #1d1a23;
-@define-color md_glow transparent;
-@define-color md_surface_container #24202b;
-@define-color md_surface_high #2e2937;
-@define-color md_on_surface #e9e2ef;
-@define-color md_on_surface_variant #c5bcd3;
-@define-color md_outline #a59ab2;
-@define-color md_outline_variant #494252;
-@define-color md_inverse_surface #e9e2ef;
-@define-color md_inverse_on_surface #332d3a;
+@define-color md_primary #8BCAD8;
+@define-color md_on_primary #00363f;
+@define-color md_primary_container #004e5a;
+@define-color md_on_primary_container #aaedf9;
+@define-color md_secondary_container #334a50;
+@define-color md_on_secondary_container #cde7ed;
+@define-color md_tertiary_container #3d4565;
+@define-color md_on_tertiary_container #dce2ff;
+@define-color md_surface #151B1E;
+@define-color md_surface_low #192125;
+@define-color md_stage #192125;
+@define-color md_surface_container #20292D;
+@define-color md_surface_high #283338;
+@define-color md_on_surface #E5E9EB;
+@define-color md_on_surface_variant #9AAEB6;
+@define-color md_outline #879497;
+@define-color md_outline_variant #3e484b;
+@define-color md_inverse_surface #E5E9EB;
+@define-color md_inverse_on_surface #2b3234;
 @define-color md_error #ffb4ab;
 ";
 
@@ -178,22 +176,8 @@ fn refresh_tint(theme: &Theme) {
         } else {
             82.0
         };
-        let [r, g, b] = tonal_rgb(tone, 24.0, hue);
-        let [gr, gg, gb] = tonal_rgb(
-            if dark_scheme(&theme.settings) {
-                66.0
-            } else {
-                58.0
-            },
-            34.0,
-            hue,
-        );
-        let opacity = if dark_scheme(&theme.settings) {
-            0.16
-        } else {
-            0.10
-        };
-        format!("@define-color md_stage mix(@md_surface_low, #{r:02x}{g:02x}{b:02x}, 0.26); @define-color md_glow alpha(#{gr:02x}{gg:02x}{gb:02x}, {opacity});")
+        let [r, g, b] = tonal_rgb(tone, 18.0, hue);
+        format!("@define-color md_stage mix(@md_surface_low, #{r:02x}{g:02x}{b:02x}, 0.22);")
     } else {
         String::new()
     };
@@ -273,61 +257,4 @@ fn tonal_rgb(tone: f64, chroma: f64, hue: f64) -> [u8; 3] {
         }
         chroma *= 0.8;
     }
-}
-
-/// Cache a tiny diffuse texture when its color changes. Do not retain a
-/// window-sized CSS gradient surface or run a separate animation source.
-pub(crate) fn attach_cover_glow(widget: &impl IsA<gtk::Widget>) {
-    use std::{cell::RefCell, rc::Rc};
-    let texture = Rc::new(RefCell::new(None::<gtk::cairo::ImageSurface>));
-    let color = Rc::new(RefCell::new(None::<gtk::gdk::RGBA>));
-    let refresh = {
-        let texture = texture.clone();
-        let color = color.clone();
-        move |widget: &gtk::Widget| {
-            let next = widget.style_context().lookup_color("md_glow");
-            if *color.borrow() == next {
-                return;
-            }
-            *color.borrow_mut() = next;
-            let surface = next.filter(|c| c.alpha() > 0.0).and_then(|color| {
-                let surface =
-                    gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, 64, 64).ok()?;
-                let cr = gtk::cairo::Context::new(&surface).ok()?;
-                let glow = gtk::cairo::RadialGradient::new(32.0, 24.0, 0.0, 32.0, 24.0, 40.0);
-                for (offset, alpha) in [(0.0, 1.0), (0.5, 0.45), (1.0, 0.0)] {
-                    glow.add_color_stop_rgba(
-                        offset,
-                        color.red(),
-                        color.green(),
-                        color.blue(),
-                        color.alpha() * alpha,
-                    );
-                }
-                cr.set_source(&glow).ok()?;
-                cr.paint().ok()?;
-                Some(surface)
-            });
-            texture.replace(surface);
-            widget.queue_draw();
-        }
-    };
-    let widget = widget.upcast_ref::<gtk::Widget>();
-    refresh(widget);
-    widget.connect_style_updated(move |widget| refresh(widget));
-    widget.connect_draw(move |widget, cr| {
-        if let Some(surface) = texture.borrow().as_ref() {
-            let _ = cr.save();
-            cr.scale(
-                f64::from(widget.allocated_width()) / 64.0,
-                f64::from(widget.allocated_height()) / 64.0,
-            );
-            if cr.set_source_surface(surface, 0.0, 0.0).is_ok() {
-                cr.source().set_filter(gtk::cairo::Filter::Bilinear);
-                let _ = cr.paint();
-            }
-            let _ = cr.restore();
-        }
-        glib::Propagation::Proceed
-    });
 }

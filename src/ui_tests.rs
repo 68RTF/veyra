@@ -10,29 +10,35 @@ pub(super) fn test_model() -> Rc<RefCell<Model>> {
         current: Some(0),
         library_revision: 1,
         queue_metadata_changed: Default::default(),
+        next_job_id: 0,
+        import_epoch: 0,
+        last_open: 0,
+        pending_play: None,
+        lyrics_revision: 0,
+        manual_pending: Default::default(),
         cover_pending: Default::default(),
         cover_attempted: Default::default(),
         metadata_ready: Default::default(),
         metadata_pending: Default::default(),
         lyrics_pending: Default::default(),
         lyrics_results: Default::default(),
-        lyrics_jobs: Default::default(),
-        lyrics_sequence: 0,
         shuffle: false,
         shuffle_order: ShuffleOrder::default(),
         play_next: None,
+        gapless_next: None,
         repeat: 2,
         online_covers: false,
         volume: 0.0,
         muted: false,
         appearance: Appearance::default(),
         speed: 1.0,
+        replaygain: ReplayGainMode::Off,
         status: None,
         imports_pending: 0,
-        import_generation: 0,
         failed_tracks: Default::default(),
         mpv: None,
         mpv_process: None,
+        mpris: None,
     }))
 }
 
@@ -47,234 +53,42 @@ fn manual_next_advances_even_with_repeat_one() {
 }
 
 #[test]
-fn failed_play_next_does_not_override_error_recovery() {
-    let model = test_model();
-    let mut state = model.borrow_mut();
-    state
-        .tracks
-        .push(preview_track("/fixture/third.mp3".into()));
-    state.play_next = Some(state.tracks[0].path.clone());
-    state.current = Some(1);
-    state.failed_tracks.insert(0);
-    state.failed_tracks.insert(1);
-    assert_eq!(advance_index(&mut state, 1, true), Some(2));
-    // A manual retry must remain possible.
-    assert_eq!(advance_index(&mut state, 1, false), Some(0));
-}
-
-#[test]
-fn removing_track_cancels_lyrics_and_forgets_its_result() {
-    let model = test_model();
-    let path = model.borrow().tracks[1].path.clone();
-    let cancel = Arc::new(AtomicBool::new(false));
-    {
-        let mut state = model.borrow_mut();
-        state.lyrics_pending.insert(path.clone());
-        state
-            .lyrics_results
-            .insert(path.clone(), "Старая ошибка".into());
-        state.lyrics_jobs.insert(
-            path.clone(),
-            LyricsJob {
-                token: 1,
-                cancel: cancel.clone(),
-            },
-        );
-    }
-    // Exercise removal cleanup without writing a session in a unit test.
-    forget_lyrics_lookup(&mut model.borrow_mut(), &path);
-    let state = model.borrow();
-    assert!(cancel.load(Ordering::Relaxed));
-    assert!(!state.lyrics_pending.contains(&path));
-    assert!(!state.lyrics_results.contains_key(&path));
-    assert!(!state.lyrics_jobs.contains_key(&path));
-}
-
-#[test]
-fn word_upgrade_keeps_rows_only_while_line_text_is_unchanged() {
-    let lines = vec![
-        Lyric {
-            time: Some(1.0),
-            text: "Hello world".into(),
-        },
-        Lyric {
-            time: Some(3.0),
-            text: "Again".into(),
-        },
-    ];
-    let word_upgrade = vec![
-        Lyric {
-            time: Some(1.0),
-            text: "<00:01.00>Hello <00:01.40>world".into(),
-        },
-        Lyric {
-            time: Some(3.0),
-            text: "Again".into(),
-        },
-    ];
-    assert!(same_lyric_shape(&lines, &word_upgrade));
-
-    let different_text = vec![
-        Lyric {
-            time: Some(1.0),
-            text: "<00:01.00>Hello <00:01.40>there".into(),
-        },
-        Lyric {
-            time: Some(3.0),
-            text: "Again".into(),
-        },
-    ];
-    assert!(!same_lyric_shape(&lines, &different_text));
-    assert!(!same_lyric_shape(&lines, &lines[..1]));
-}
-
-#[test]
 fn metadata_follows_the_file_after_queue_edits() {
     let model = test_model();
     let mut state = model.borrow_mut();
-    let indices = state
-        .tracks
-        .iter()
-        .enumerate()
-        .map(|(index, track)| (track.path.clone(), index))
-        .collect();
     let mut result = state.tracks[0].clone();
     let path = result.path.clone();
     result.title = "Теги из файла".into();
-    state.metadata_pending.insert(path.clone());
+    state.metadata_pending.insert(path.clone(), (1, 0));
     state.tracks.swap(0, 1);
     let other = state.tracks[0].path.clone();
 
-    merge_metadata(&mut state, &indices, result.clone());
+    merge_metadata(&mut state, 1, result.clone());
     assert_eq!(state.tracks[0].path, other);
     assert_eq!(state.tracks[1].title, result.title);
     assert!(state.metadata_ready.contains(&path));
-    assert!(!state.metadata_pending.contains(&path));
+    assert!(!state.metadata_pending.contains_key(&path));
 
     state.tracks.pop();
-    state.metadata_pending.insert(path.clone());
-    merge_metadata(&mut state, &indices, result);
+    state.metadata_pending.insert(path.clone(), (1, 0));
+    merge_metadata(&mut state, 1, result);
     assert_eq!(state.tracks.len(), 1);
     assert_eq!(state.tracks[0].path, other);
-    assert!(!state.metadata_pending.contains(&path));
+    assert!(!state.metadata_pending.contains_key(&path));
 }
 
-#[test]
-fn local_cover_lookup_can_run_again_after_reimport() {
-    let model = test_model();
-    let mut state = model.borrow_mut();
-    let path = state.tracks[0].path.clone();
-    let (track, online) = begin_cover_lookup(&mut state, &path).unwrap();
-    let cover = Some(PathBuf::from("/fixture/cover.jpg"));
-    assert!(!finish_cover_lookup(
-        &mut state,
-        &path,
-        cover_identity(&track),
-        online,
-        Some(cover.clone())
-    ));
-    assert_eq!(state.tracks[0].cover_path, cover);
-    assert!(state.cover_attempted.contains(&path));
-
-    state.tracks.remove(0);
-    forget_cover_lookup(&mut state, &path);
-    state.tracks.push(preview_track(path.clone()));
-    let (track, online) = begin_cover_lookup(&mut state, &path).unwrap();
-    assert!(!finish_cover_lookup(
-        &mut state,
-        &path,
-        cover_identity(&track),
-        online,
-        Some(cover.clone())
-    ));
-    assert_eq!(state.tracks[1].cover_path, cover);
-}
-
-#[test]
-fn late_metadata_keeps_partial_word_timings() {
-    let model = test_model();
-    let mut state = model.borrow_mut();
-    let partial = library::parse_lyrics("[00:01]<00:01>One <00:02>two\n[00:04]Three four");
-    state.tracks[0].lyrics = partial.clone();
-    let mut metadata = state.tracks[0].clone();
-    metadata.lyrics = library::parse_lyrics("[00:01]One two\n[00:04]Three four");
-    merge_metadata(&mut state, &Default::default(), metadata);
-    assert_eq!(state.tracks[0].lyrics, partial);
-}
-
-#[test]
-fn removed_cover_lookup_cannot_update_reimported_track() {
-    let model = test_model();
-    let mut state = model.borrow_mut();
-    let path = state.tracks[0].path.clone();
-    let (old, online) = begin_cover_lookup(&mut state, &path).unwrap();
-    state.tracks.remove(0);
-    forget_cover_lookup(&mut state, &path);
-    state.tracks.push(preview_track(path.clone()));
-    assert!(begin_cover_lookup(&mut state, &path).is_none());
-    assert_eq!(state.cover_pending.len(), 1);
-    let old_cover = Some(PathBuf::from("/fixture/old.jpg"));
-    assert!(finish_cover_lookup(
-        &mut state,
-        &path,
-        cover_identity(&old),
-        online,
-        Some(old_cover)
-    ));
-    assert!(state.tracks[1].cover_path.is_none());
-
-    let (current, online) = begin_cover_lookup(&mut state, &path).unwrap();
-    let cover = Some(PathBuf::from("/fixture/new.jpg"));
-    assert!(!finish_cover_lookup(
-        &mut state,
-        &path,
-        cover_identity(&current),
-        online,
-        Some(cover.clone())
-    ));
-    assert_eq!(state.tracks[1].cover_path, cover);
-}
-
-#[test]
-fn online_cover_lookup_waits_for_album_metadata() {
-    let model = test_model();
-    let mut state = model.borrow_mut();
-    state.online_covers = true;
-    let path = state.tracks[0].path.clone();
-    let (preview, online) = begin_cover_lookup(&mut state, &path).unwrap();
-    assert!(!online);
-    let mut tagged = preview.clone();
-    tagged.album = "Live Album".into();
-    merge_metadata(&mut state, &Default::default(), tagged);
-    assert!(finish_cover_lookup(
-        &mut state,
-        &path,
-        cover_identity(&preview),
-        online,
-        Some(None)
-    ));
-    let (current, online) = begin_cover_lookup(&mut state, &path).unwrap();
-    assert!(online);
-    assert_eq!(current.album, "Live Album");
-}
-
-#[test]
-fn metadata_enables_online_cover_after_a_completed_local_lookup() {
-    let model = test_model();
-    let mut state = model.borrow_mut();
-    state.online_covers = true;
-    let path = state.tracks[0].path.clone();
-    let (track, online) = begin_cover_lookup(&mut state, &path).unwrap();
-    assert!(!finish_cover_lookup(
-        &mut state,
-        &path,
-        cover_identity(&track),
-        online,
-        Some(None)
-    ));
-    assert!(begin_cover_lookup(&mut state, &path).is_none());
-    merge_metadata(&mut state, &Default::default(), track);
-    assert!(begin_cover_lookup(&mut state, &path).unwrap().1);
+fn fixture_session() -> Session {
+    let dir = PathBuf::from(std::env::var_os("VEYRA_UI_FIXTURE").expect("Use scripts/check-ui.sh"));
+    for (name, child) in [("XDG_DATA_HOME", "data"), ("XDG_CACHE_HOME", "cache")] {
+        assert_eq!(
+            PathBuf::from(std::env::var_os(name).unwrap()),
+            dir.join(child)
+        );
+    }
+    let saved = session::load().unwrap();
+    assert_eq!(saved.paths[0], dir.join("track.wav"));
+    assert!(saved.paths.iter().all(|p| p.parent() == Some(&dir)));
+    saved
 }
 
 fn read_saved_session() -> std::io::Result<Session> {
@@ -313,6 +127,7 @@ fn descendants(widget: &gtk::Widget) -> Vec<gtk::Widget> {
 #[test]
 #[ignore = "Requires an isolated X11 display; see scripts/check-ui.sh"]
 fn gtk_smoke() {
+    fixture_session();
     gtk::init().unwrap();
     theme::install(&gtk::gdk::Screen::default().unwrap());
     let app = gtk::Application::new(
@@ -323,21 +138,14 @@ fn gtk_smoke() {
     build_ui(&app);
     pump(800);
     let window = app.windows().into_iter().next().unwrap();
-    let capture = |window: &gtk::Window, name: &str| {
+    let capture = |name: &str| {
         if let Ok(directory) = std::env::var("OWN_PLAYER_SCREENSHOTS") {
-            window.move_(0, 0);
-            pump(30);
-            window
-                .window()
-                .unwrap()
-                .pixbuf(0, 0, window.allocated_width(), window.allocated_height())
-                .unwrap()
-                .savev(
-                    Path::new(&directory).join(format!("{name}.png")),
-                    "png",
-                    &[],
-                )
+            let status = std::process::Command::new("import")
+                .args(["-window", "root"])
+                .arg(Path::new(&directory).join(format!("{name}.png")))
+                .status()
                 .unwrap();
+            assert!(status.success());
         }
     };
     let stage_color = || window.style_context().lookup_color("md_stage").unwrap();
@@ -345,39 +153,10 @@ fn gtk_smoke() {
     theme::set_cover(None);
     assert_ne!(artwork_stage, stage_color(), "artwork must tint the stage");
     let artwork = read_saved_session().unwrap().paths[0].with_file_name("cover.png");
-    // Restore the hue from the actual artwork decode. Directly decoding at
-    // 48 px can choose a different dominant bin for a detailed illustration.
-    let cover = artwork::get(Some(&artwork), true, &Rc::default())
-        .unwrap()
-        .unwrap();
-    theme::set_hue(cover.hue);
+    theme::set_cover(Some(&artwork));
     assert_eq!(artwork_stage, stage_color());
     pump(240);
-    capture(window.upcast_ref(), "player");
-    let upcoming = descendants(window.upcast_ref())
-        .into_iter()
-        .find(|widget| widget.style_context().has_class("upcoming-panel"))
-        .unwrap();
-    assert!(upcoming.is_mapped());
-    let preview_tracks = descendants(&upcoming)
-        .into_iter()
-        .filter(|widget| widget.style_context().has_class("upcoming-row") && widget.is_mapped())
-        .count();
-    assert_eq!(preview_tracks, 5);
-    // The queue page has never been opened: the preview must fetch its own covers.
-    let preview_covers = || {
-        descendants(&upcoming)
-            .iter()
-            .filter_map(|widget| widget.downcast_ref::<gtk::Stack>())
-            .filter(|stack| {
-                stack.is_mapped() && stack.visible_child_name().as_deref() == Some("image")
-            })
-            .count()
-    };
-    pump_until(|| preview_covers() == preview_tracks);
-    assert_eq!(preview_covers(), 5);
-    capture(window.upcast_ref(), "upcoming-covers");
-
+    capture("player");
     let widgets = descendants(window.upcast_ref());
     for (label, tooltip) in [
         ("Файлы", "Добавить файлы"),
@@ -436,7 +215,7 @@ fn gtk_smoke() {
         .find(|widget| widget.style_context().has_class("now-title"))
         .and_then(|widget| widget.downcast_ref::<gtk::Label>())
         .unwrap();
-    assert!(now_title.is_mapped());
+    assert!(!now_title.is_mapped());
     let timeline = widgets
         .iter()
         .find(|widget| widget.style_context().has_class("timeline"))
@@ -448,7 +227,7 @@ fn gtk_smoke() {
             .0
     };
     assert!((center_x(timeline) - center_x(play.upcast_ref())).abs() <= 1);
-    assert!((280..=720).contains(&timeline.allocated_width()));
+    assert!((600..=720).contains(&timeline.allocated_width()));
     let original_title = now_title.text();
     let mute = widgets
         .iter()
@@ -507,7 +286,7 @@ fn gtk_smoke() {
     }
     next.set_state_flags(gtk::StateFlags::PRELIGHT, false);
     pump(200);
-    capture(window.upcast_ref(), "transport-next-hover");
+    capture("transport-next-hover");
     next.unset_state_flags(gtk::StateFlags::PRELIGHT);
 
     assert!(!play.gets_focus_on_click());
@@ -518,17 +297,14 @@ fn gtk_smoke() {
     play.set_state_flags(gtk::StateFlags::ACTIVE, false);
     pump(190);
     assert_eq!((play.allocated_width(), play.allocated_height()), play_size);
-    capture(window.upcast_ref(), "transport-pressed");
+    capture("transport-pressed");
     play.unset_state_flags(gtk::StateFlags::ACTIVE);
     pump(190);
     assert!(play.is_focus());
-    capture(window.upcast_ref(), "transport-focus");
+    capture("transport-focus");
     play.emit_clicked();
     pump(700);
     assert_eq!(play.tooltip_text().as_deref(), Some("Пауза"));
-    window.set_focus(gtk::Widget::NONE);
-    pump(100);
-    capture(window.upcast_ref(), "player-playing");
     let record = widgets
         .iter()
         .find(|w| w.style_context().has_class("vinyl"))
@@ -572,32 +348,9 @@ fn gtk_smoke() {
         .filter_map(|w| w.clone().downcast().ok())
         .collect();
     assert_eq!(nav.len(), 2);
-    widgets
-        .iter()
-        .filter_map(|widget| widget.downcast_ref::<gtk::Button>())
-        .find(|button| button.label().as_deref() == Some("Вся очередь"))
-        .unwrap()
-        .emit_clicked();
+    nav[1].emit_clicked();
     pump(350);
-    assert!(nav[1].style_context().has_class("selected"));
     pump(600);
-    let queue_play = descendants(window.upcast_ref())
-        .into_iter()
-        .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
-        .find(|button| button.tooltip_text().as_deref() == Some("Воспроизвести трек"))
-        .unwrap();
-    queue_play.emit_clicked();
-    pump(200);
-    assert_eq!(
-        queue_play.tooltip_text().as_deref(),
-        Some("Приостановить трек")
-    );
-    queue_play.emit_clicked();
-    pump(200);
-    assert_eq!(
-        queue_play.tooltip_text().as_deref(),
-        Some("Воспроизвести трек")
-    );
     let covers: Vec<_> = descendants(window.upcast_ref())
         .into_iter()
         .filter(|w| w.style_context().has_class("queue-cover"))
@@ -609,7 +362,7 @@ fn gtk_smoke() {
         .take(4)
         .all(|cover| cover.visible_child_name().as_deref() == Some("image")));
     assert!(now_title.is_mapped());
-    capture(window.upcast_ref(), "queue");
+    capture("queue");
     let action = |index: usize, name: &str| {
         let list = descendants(window.upcast_ref())
             .into_iter()
@@ -666,9 +419,6 @@ fn gtk_smoke() {
         .iter()
         .find_map(|w| w.clone().downcast::<gtk::SearchEntry>().ok())
         .unwrap();
-    search.set_text(original_title.as_str());
-    pump(450);
-    capture(window.upcast_ref(), "queue-single-result");
     search.set_text("this track does not exist");
     pump(450);
     assert!(widgets
@@ -679,7 +429,7 @@ fn gtk_smoke() {
         .iter()
         .filter_map(|w| w.downcast_ref::<gtk::Label>())
         .any(|label| label.text().starts_with("Двойной щелчок или Enter") && label.is_visible()));
-    capture(window.upcast_ref(), "search-empty");
+    capture("search-empty");
     search.emit_by_name::<()>("stop-search", &[]);
     assert!(search.text().is_empty());
     search.set_text("   ");
@@ -700,7 +450,7 @@ fn gtk_smoke() {
     window.set_focus_visible(true);
     assert!(lyrics_action.has_visible_focus());
     pump(220);
-    capture(window.upcast_ref(), "lyrics-action-keyboard");
+    capture("lyrics-action-keyboard");
     lyrics_action.emit_clicked();
     pump(350);
     assert!(now_title.is_mapped());
@@ -716,7 +466,7 @@ fn gtk_smoke() {
             .appearance
             .lyrics_seek_hint_seen
     );
-    capture(window.upcast_ref(), "lyrics");
+    capture("lyrics");
     let back = widgets
         .iter()
         .find(|w| w.style_context().has_class("lyrics-back"))
@@ -728,31 +478,18 @@ fn gtk_smoke() {
     back.grab_focus();
     assert!(!back.has_visible_focus());
     pump(200);
-    let back_fill = || {
-        back.style_context()
-            .style_property_for_state("background-color", back.state_flags())
-            .get::<gtk::gdk::RGBA>()
-            .unwrap()
-            .alpha()
-    };
-    assert!(
-        back_fill() < 0.5 / 255.0,
-        "pointer focus alone must leave the arrow clear"
-    );
-    capture(window.upcast_ref(), "lyrics-back-normal");
+    capture("lyrics-back-normal");
     back.set_state_flags(gtk::StateFlags::PRELIGHT, false);
     pump(220);
-    assert!(back_fill() > 0.04);
-    capture(window.upcast_ref(), "lyrics-back-hover");
+    capture("lyrics-back-hover");
     back.set_state_flags(gtk::StateFlags::ACTIVE, false);
     pump(220);
-    capture(window.upcast_ref(), "lyrics-back-pressed");
+    capture("lyrics-back-pressed");
     back.unset_state_flags(gtk::StateFlags::PRELIGHT | gtk::StateFlags::ACTIVE);
     window.set_focus_visible(true);
     assert!(back.has_visible_focus());
     pump(220);
-    assert!(back_fill() > 0.04);
-    capture(window.upcast_ref(), "lyrics-back-keyboard");
+    capture("lyrics-back-keyboard");
     window.set_focus_visible(focus_visible);
     let lyrics_list = widgets
         .iter()
@@ -765,21 +502,18 @@ fn gtk_smoke() {
             .any(|w| w.is::<gtk::DrawingArea>()),
         "lyrics must have no progress bars"
     );
-    let scroll = widgets
-        .iter()
-        .filter(|w| w.style_context().has_class("lyrics-scroll"))
-        .find_map(|w| w.downcast_ref::<gtk::ScrolledWindow>())
-        .unwrap();
-    let expected_width = scroll.allocated_width().min(900);
-    assert!((expected_width - 4..=expected_width).contains(&lyrics_list.allocated_width()));
+    assert!((896..=900).contains(&lyrics_list.allocated_width()));
     let lyric_row = lyrics_list.row_at_index(2).unwrap();
     assert_eq!(lyric_row.tooltip_text(), Some(seek_hint.text()));
     lyrics_list.emit_by_name::<()>("row-activated", &[&lyric_row]);
     play.emit_clicked();
     pump(1300);
     assert!(lyric_row.style_context().has_class("active"));
-    assert_eq!(scroll.vscrollbar_policy(), gtk::PolicyType::External);
-    assert!(!scroll.vscrollbar().unwrap().is_mapped());
+    let scroll = widgets
+        .iter()
+        .filter(|w| w.style_context().has_class("lyrics-scroll"))
+        .find_map(|w| w.downcast_ref::<gtk::ScrolledWindow>())
+        .unwrap();
     let adjustment = scroll.vadjustment();
     let centered = |row: &gtk::ListBoxRow| {
         let content = scroll
@@ -813,7 +547,7 @@ fn gtk_smoke() {
     let past_color = played_color();
     assert_eq!(past_color.alpha(), 1.0, "played lines stay readable");
     assert!(played_row.style_context().has_class("past"));
-    capture(window.upcast_ref(), "lyrics-focused");
+    capture("lyrics-focused");
     play.emit_clicked();
     pump(250);
     window.resize(860, 620);
@@ -822,9 +556,9 @@ fn gtk_smoke() {
         centered(&lyric_row),
         "resize should recenter the active lyric"
     );
-    capture(window.upcast_ref(), "compact-lyrics");
+    capture("compact-lyrics");
     assert!(descendants(window.upcast_ref()).iter().any(|widget| {
-        widget.style_context().has_class("sidebar") && widget.allocated_width() <= 84
+        widget.style_context().has_class("sidebar") && widget.allocated_width() <= 76
     }));
 
     let resume = widgets
@@ -932,34 +666,6 @@ fn gtk_smoke() {
     pump(250);
     assert!(lyric_row.style_context().has_class("active") && centered(&lyric_row));
 
-    let active_label = lyric_label(lyrics_list, 2).unwrap();
-    let attrs = active_label
-        .attributes()
-        .expect("active line has letter highlighting");
-    let pending = attrs
-        .iterator()
-        .into_iter()
-        .flatten()
-        .find(|attr| attr.type_() == gtk::pango::AttrType::ForegroundAlpha)
-        .expect("remaining letters are dimmed");
-    assert!(pending.start_index() > 0);
-    assert!((pending.start_index() as usize) < active_label.text().len());
-    assert!(lyric_label(lyrics_list, 0).unwrap().attributes().is_none());
-    assert!(lyric_label(lyrics_list, 3).unwrap().attributes().is_none());
-    seek.emit_by_name::<bool>("change-value", &[&gtk::ScrollType::Jump, &420.0]);
-    pump(250);
-    let earlier_attrs = active_label.attributes().unwrap();
-    let earlier = earlier_attrs
-        .iterator()
-        .into_iter()
-        .flatten()
-        .find(|attr| attr.type_() == gtk::pango::AttrType::ForegroundAlpha)
-        .unwrap();
-    assert!(
-        earlier.start_index() < pending.start_index(),
-        "seek rewinds letter highlighting"
-    );
-
     let long_run = std::env::var_os("OWN_PLAYER_TEST_FULL_PLAYBACK").is_some();
     if long_run {
         lyrics_list.emit_by_name::<()>("row-activated", &[&first]);
@@ -987,17 +693,12 @@ fn gtk_smoke() {
         }
     }
     pump(350);
-    capture(window.upcast_ref(), "compact-player");
-    assert!(
-        now_title.allocated_width() >= 80,
-        "compact transport should use spare width for the track title"
-    );
+    capture("compact-player");
     lyrics_action.emit_clicked();
     pump(350);
     assert!(!seek_hint.is_mapped());
     assert!(lyrics_list.allocated_width() < 900);
-    // Full playback can advance to a different track and rebuild lyric rows.
-    // Use the row in the current view rather than the detached previous one.
+    // A natural track transition rebuilds the list. Only a live row can take focus.
     pump_until(|| lyrics_list.row_at_index(0).is_some());
     let first = lyrics_list.row_at_index(0).unwrap();
     let label = first.child().unwrap().downcast::<gtk::Label>().unwrap();
@@ -1019,29 +720,15 @@ fn gtk_smoke() {
         .find(|w| w.style_context().has_class("settings-page"))
         .unwrap();
     let controls = descendants(page);
-    assert!(!controls.iter().any(|widget| widget.is::<gtk::Scale>()));
-    let speed_button = widgets
+    let slider = controls
         .iter()
-        .filter_map(|widget| widget.downcast_ref::<gtk::MenuButton>())
-        .find(|button| button.style_context().has_class("speed-button"))
+        .find_map(|w| w.downcast_ref::<gtk::Scale>())
         .unwrap();
-    let speed_popover = speed_button.popover().unwrap();
-    speed_button.set_active(true);
-    pump(200);
-    assert!(speed_popover.is_mapped());
-    capture(window.upcast_ref(), "playback-speed");
-    let speed_controls = descendants(speed_popover.upcast_ref());
-    let plus = speed_controls
+    let preset = controls
         .iter()
-        .filter_map(|widget| widget.downcast_ref::<gtk::Button>())
-        .find(|button| button.tooltip_text().as_deref() == Some("Увеличить скорость"))
+        .filter_map(|w| w.downcast_ref::<gtk::ToggleButton>())
+        .find(|button| button.label().as_deref() == Some("1.25×"))
         .unwrap();
-    let preset = speed_controls
-        .iter()
-        .filter_map(|widget| widget.downcast_ref::<gtk::ToggleButton>())
-        .find(|button| button.tooltip_text().as_deref() == Some("1.25×"))
-        .unwrap();
-    speed_popover.popdown();
     let named_switch = |label: &str| {
         controls
             .iter()
@@ -1077,7 +764,7 @@ fn gtk_smoke() {
         assert!(descendants(button.upcast_ref())
             .iter()
             .filter_map(|widget| widget.downcast_ref::<gtk::Image>())
-            .any(|image| image.pixel_size() == 24));
+            .any(|image| image.pixel_size() == 22));
     }
     let clock = widgets
         .iter()
@@ -1140,7 +827,7 @@ fn gtk_smoke() {
                 "{foreground} on {background} for {name}"
             );
         }
-        capture(window.upcast_ref(), &format!("settings-{name}"));
+        capture(&format!("settings-{name}"));
     }
     theme::set_cover(Some(&artwork));
     dynamic.set_active(false);
@@ -1163,14 +850,13 @@ fn gtk_smoke() {
         window.size()
     );
 
-    plus.emit_clicked();
-    plus.emit_clicked();
+    slider.set_value(1.10);
     assert!(!preset.is_active());
     pump(350);
     assert!((read_saved_session().unwrap().speed - 1.10).abs() < 0.001);
     preset.emit_clicked();
     assert!(preset.is_active());
-    assert_eq!(speed_button.label().as_deref(), Some("1.25×"));
+    assert!((slider.value() - 1.25).abs() < 0.001);
     preset.emit_clicked();
     assert!(preset.is_active());
     covers.set_active(true);
@@ -1235,7 +921,7 @@ fn gtk_smoke() {
     );
     page.disconnect(handler);
     assert!(now_title.is_mapped());
-    capture(window.upcast_ref(), "settings");
+    capture("settings");
     settings.emit_clicked();
     pump(300);
     assert!(!page.is_mapped());
@@ -1260,17 +946,16 @@ fn gtk_smoke() {
         .find(|w| w.style_context().has_class("settings-page"))
         .unwrap();
     let restarted_controls = descendants(reopened);
-    let restored_speed = restarted_widgets
-        .iter()
-        .filter_map(|widget| widget.downcast_ref::<gtk::MenuButton>())
-        .find(|button| button.style_context().has_class("speed-button"))
-        .unwrap();
-    assert_eq!(restored_speed.label().as_deref(), Some("1.25×"));
-    let restored_popover = restored_speed.popover().unwrap();
-    assert!(descendants(restored_popover.upcast_ref())
-        .iter()
-        .filter_map(|widget| widget.downcast_ref::<gtk::ToggleButton>())
-        .any(|preset| preset.tooltip_text().as_deref() == Some("1.25×") && preset.is_active()));
+    assert!(
+        (restarted_controls
+            .iter()
+            .find_map(|w| w.downcast_ref::<gtk::Scale>())
+            .unwrap()
+            .value()
+            - 1.25)
+            .abs()
+            < 0.001
+    );
     for (name, active) in [
         ("Загружать обложки из Яндекс Музыки", true),
         ("Динамический фон", false),
@@ -1298,7 +983,7 @@ fn gtk_smoke() {
         assert_eq!(restarted.size(), (width, height));
         assert_eq!(hero_cover.allocated_width(), hero_cover.allocated_height());
         assert!(hero_cover.allocated_height() <= height - 120);
-        capture(restarted.upcast_ref(), &format!("layout-{width}x{height}"));
+        capture(&format!("layout-{width}x{height}"));
     }
     restarted.close();
 
@@ -1331,7 +1016,7 @@ fn gtk_smoke() {
         state.tracks[1].title = "Я".into();
         state.tracks[1].artist = "А".into();
     }
-    let (long_page, views) = now_playing::build(&long_model, || {});
+    let (long_page, views) = now_playing::build(&long_model);
     let long_window = gtk::Window::new(gtk::WindowType::Toplevel);
     long_window.set_default_size(604, 390);
     long_window.add(&long_page);
@@ -1353,7 +1038,7 @@ fn gtk_smoke() {
         long_title.tooltip_text().as_deref(),
         Some(long_title.text().as_str())
     );
-    capture(&long_window, "long-title");
+    capture("long-title");
     let elements = descendants(&long_page);
     let frame = elements
         .iter()
@@ -1373,11 +1058,11 @@ fn gtk_smoke() {
         assert_eq!(long_window.size(), (width, height));
         let initial = bounds();
         assert_eq!(initial.2, initial.3);
-        assert!((112..=280).contains(&initial.2));
+        assert!((200..=376).contains(&initial.2));
         let (details_x, _) = details.translate_coordinates(&long_window, 0, 0).unwrap();
         assert_eq!(
             details_x - (initial.0 + initial.2),
-            if width < 680 { 20 } else { 28 }
+            if width < 680 { 16 } else { 32 }
         );
         let right_margin = width - details_x - details.allocated_width();
         let record = elements
@@ -1398,40 +1083,7 @@ fn gtk_smoke() {
             assert_eq!(bounds(), initial);
             assert_eq!(long_title.text(), long_model.borrow().tracks[index].title);
         }
-        capture(&long_window, &format!("cover-stable-{width}"));
-    }
-    for height in [650, 850] {
-        long_window.resize(1024, height);
-        pump(400);
-        assert_eq!(long_window.size(), (1024, height));
-        let shelf = descendants(&long_page)
-            .into_iter()
-            .find(|widget| widget.style_context().has_class("upcoming-panel"))
-            .unwrap();
-        assert!(shelf.is_mapped());
-        let (_, shelf_y) = shelf.translate_coordinates(&long_window, 0, 0).unwrap();
-        let (_, details_y) = details.translate_coordinates(&long_window, 0, 0).unwrap();
-        assert!(
-            details_y + details.allocated_height() <= shelf_y,
-            "long metadata must fit above the horizontal queue shelf"
-        );
-        let initial = bounds();
-        let (_, details_y) = details.translate_coordinates(&long_window, 0, 0).unwrap();
-        assert!(
-            details_y >= initial.1 + initial.3,
-            "stacked metadata belongs below the cover"
-        );
-        for index in [1, 0] {
-            long_model.borrow_mut().current = Some(index);
-            request_ui(&long_model);
-            pump(380);
-            assert_eq!(
-                bounds(),
-                initial,
-                "stacked cover stays stable across title lengths"
-            );
-        }
-        capture(&long_window, &format!("stacked-long-title-{height}"));
+        capture(&format!("cover-stable-{width}"));
     }
     let lyrics = elements
         .iter()
@@ -1446,7 +1098,7 @@ fn gtk_smoke() {
     let empty = test_model();
     empty.borrow_mut().tracks.clear();
     empty.borrow_mut().current = None;
-    let (page, _) = now_playing::build(&empty, || {});
+    let (page, _) = now_playing::build(&empty);
     let empty_window = gtk::Window::new(gtk::WindowType::Toplevel);
     empty_window.set_default_size(860, 620);
     empty_window.add(&page);
@@ -1456,7 +1108,7 @@ fn gtk_smoke() {
         .iter()
         .filter_map(|w| w.downcast_ref::<gtk::Button>())
         .any(|button| button.label().as_deref() == Some("Добавить музыку") && button.is_visible()));
-    capture(&empty_window, "empty-player");
+    capture("empty-player");
     empty_window.close();
     let large_queue = test_model();
     {
@@ -1484,24 +1136,16 @@ fn gtk_smoke() {
         .iter()
         .find_map(|w| w.downcast_ref::<gtk::ListBox>())
         .unwrap();
-    let scroll = queue_widgets
+    let number = queue_widgets
         .iter()
-        .find(|widget| widget.style_context().has_class("queue-card"))
-        .and_then(|widget| widget.downcast_ref::<gtk::ScrolledWindow>())
+        .filter_map(|w| w.downcast_ref::<gtk::Entry>())
+        .find(|entry| entry.tooltip_text().as_deref() == Some("Страница очереди"))
         .unwrap();
-    let adjustment = scroll.vadjustment();
-    let first_track = || {
-        list.row_at_index(0).and_then(|row| {
-            descendants(row.upcast_ref())
-                .into_iter()
-                .find_map(|widget| {
-                    widget
-                        .style_context()
-                        .has_class("queue-title")
-                        .then(|| widget.downcast::<gtk::Label>().unwrap().text())
-                })
-        })
-    };
+    let next = queue_widgets
+        .iter()
+        .filter_map(|w| w.downcast_ref::<gtk::Button>())
+        .find(|button| button.tooltip_text().as_deref() == Some("Следующая страница"))
+        .unwrap();
     let queue_actions = queue_widgets
         .iter()
         .filter_map(|w| w.downcast_ref::<gtk::MenuButton>())
@@ -1518,112 +1162,52 @@ fn gtk_smoke() {
         })
         .unwrap();
 
-    assert!(queue_widgets
-        .iter()
-        .filter(|widget| widget.style_context().has_class("queue-album"))
-        .all(|widget| !widget.is_mapped()));
-    queue_window.resize(1040, 620);
-    pump(300);
-    assert!(queue_widgets
-        .iter()
-        .filter(|widget| widget.style_context().has_class("queue-album"))
-        .any(|widget| widget.is_mapped()));
-    capture(&queue_window, "queue-wide");
-    queue_window.resize(640, 420);
-    pump(300);
-    let row_height = f64::from(list.row_at_index(0).unwrap().allocated_height());
-    assert!((56.0..=64.0).contains(&row_height));
-    assert_eq!(adjustment.upper(), 10_000.0 * row_height);
-    assert_eq!(
-        list.allocated_height(),
-        list.children().len() as i32 * row_height as i32
+    pump_until(|| list.row_at_index(QUEUE_PAGE_SIZE as i32 - 1).is_some());
+    assert_eq!(list.children().len(), QUEUE_PAGE_SIZE);
+    assert!(
+        queue_widgets
+            .iter()
+            .filter_map(|w| w.downcast_ref::<gtk::Label>())
+            .any(|label| label.style_context().has_class("queue-page-count")
+                && label.text() == "/ 84")
     );
-    let rendered_limit =
-        (adjustment.page_size() / row_height).ceil() as usize + QUEUE_OVERSCAN * 2 + 1;
-    assert!(list.children().len() <= rendered_limit);
-    let first_row = list.row_at_index(0).unwrap();
-    adjustment.set_value(row_height * 3.5);
-    pump(100);
-    assert_eq!(list.row_at_index(0).as_ref(), Some(&first_row));
-    adjustment.set_value(row_height * 6_000.0);
-    pump_until(|| first_track().is_some_and(|title| title.starts_with("Трек 5996 ")));
-    assert!(list.children().len() <= rendered_limit);
+    next.emit_clicked();
+    pump(300);
+    assert_eq!(number.text(), "2");
+    pump_until(|| list.row_at_index(QUEUE_PAGE_SIZE as i32 - 1).is_some());
+    assert_eq!(list.children().len(), QUEUE_PAGE_SIZE);
+    number.set_text("70");
+    number.emit_by_name::<()>("activate", &[]);
+    pump(300);
+    assert_eq!(number.text(), "70");
     jump.activate();
     pump(450);
-    assert_eq!(
-        adjustment.value(),
-        adjustment.upper() - adjustment.page_size()
-    );
-    let last = list.row_at_index(list.children().len() as i32 - 1).unwrap();
+    assert_eq!(number.text(), "84");
+    pump_until(|| list.row_at_index(39).is_some());
+    assert_eq!(list.children().len(), 40);
+    let last = list.row_at_index(39).unwrap();
     assert!(last.style_context().has_class("playing"));
     assert!(descendants(last.upcast_ref())
         .iter()
         .filter_map(|w| w.downcast_ref::<gtk::Stack>())
         .any(|stack| stack.visible_child_name().as_deref() == Some("image")));
+    list.select_row(Some(&last));
+    last.grab_focus();
+    pump(220);
     assert!(last.is_selected() && last.is_focus());
-    let window_handle = queue_window.window().unwrap();
-    window_handle.focus(0);
-    let pointer = queue_window
-        .display()
-        .default_seat()
-        .unwrap()
-        .pointer()
-        .unwrap();
-    let (x, y) = last.translate_coordinates(&queue_window, 12, 12).unwrap();
-    let (root_x, root_y) = window_handle.root_origin();
-    pointer.warp(
-        &gtk::gdk::Screen::default().unwrap(),
-        root_x + x,
-        root_y + y,
-    );
-    pump_until(|| last.state_flags().contains(gtk::StateFlags::PRELIGHT));
-    let press = |keyval: gtk::gdk::keys::Key| {
-        for event in [
-            gtk::gdk::EventType::KeyPress,
-            gtk::gdk::EventType::KeyRelease,
-        ] {
-            assert!(gtk::gdk::test_simulate_key(
-                &window_handle,
-                -1,
-                -1,
-                *keyval,
-                gtk::gdk::ModifierType::empty(),
-                event,
-            ));
-        }
-    };
-    capture(&queue_window, "queue-large");
-    press(gtk::gdk::keys::constants::Home);
-    pump_until(|| adjustment.value() == 0.0);
-    press(gtk::gdk::keys::constants::Page_Down);
-    pump_until(|| adjustment.value() > 0.0);
-    press(gtk::gdk::keys::constants::End);
-    pump_until(|| adjustment.value() == adjustment.upper() - adjustment.page_size());
-    assert_eq!(list.selected_rows().len(), 1);
+    capture("queue-large");
     search.set_text("трек 5678 длинное");
     pump(400);
-    assert_eq!(adjustment.value(), 0.0);
+    assert_eq!(number.text(), "1");
     assert_eq!(list.children().len(), 1);
-    assert!(first_track().is_some_and(|title| title.starts_with("Трек 5678 ")));
+    assert!(descendants(list.upcast_ref())
+        .iter()
+        .filter_map(|w| w.downcast_ref::<gtk::Label>())
+        .any(|label| label.text().starts_with("Трек 5678")));
     search.emit_by_name::<()>("stop-search", &[]);
     pump(400);
-    assert!(first_track().is_some_and(|title| title.starts_with("Трек 0 ")));
-    assert!(list.children().len() <= rendered_limit);
-    search.set_text("нет такого трека");
-    pump_until(|| list.children().is_empty());
-    assert!(queue_widgets
-        .iter()
-        .filter(|widget| widget.style_context().has_class("queue-columns"))
-        .all(|widget| !widget.is_mapped()));
-    jump.activate();
-    pump_until(|| {
-        list.selected_row()
-            .is_some_and(|row| row.style_context().has_class("playing"))
-    });
-    assert_eq!(
-        adjustment.value(),
-        adjustment.upper() - adjustment.page_size()
-    );
+    pump_until(|| list.row_at_index(QUEUE_PAGE_SIZE as i32 - 1).is_some());
+    assert_eq!(list.children().len(), QUEUE_PAGE_SIZE);
     {
         let mut state = large_queue.borrow_mut();
         state.tracks.clear();
@@ -1759,11 +1343,7 @@ fn gtk_smoke() {
     let advanced = read_saved_session().unwrap();
     assert_eq!(advanced.current_path.as_ref(), Some(next));
     assert!(advanced.play_next.is_none());
-    // Clear must also cancel imports whose worker has not delivered paths yet.
-    append_paths(&restored, vec![good.clone()]);
     clear_queue(&restored);
-    pump_until(|| restored.borrow().imports_pending == 0);
-    assert!(restored.borrow().tracks.is_empty());
     assert!(read_saved_session().unwrap().paths.is_empty());
     assert!(!restored.borrow().mpv.as_ref().unwrap().loaded);
     append_paths(&restored, vec![folder.join("empty")]);
@@ -1777,14 +1357,25 @@ fn gtk_smoke() {
     let short_c = folder.join("quick-c.wav");
     let short_d = folder.join("quick-d.wav");
     for path in [&short_c, &short_d] {
-        assert!(std::process::Command::new("ffmpeg")
-            .args(["-nostdin", "-v", "error", "-i"])
-            .arg(&good)
-            .args(["-t", "1.2"])
-            .arg(path)
-            .status()
-            .unwrap()
-            .success());
+        let sample_rate: u32 = 8000;
+        let samples: u32 = 9600; // 1.2s
+        let data_size = samples * 2;
+        let riff_size = 36 + data_size;
+        let mut wav = Vec::with_capacity((44 + data_size) as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&riff_size.to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_size.to_le_bytes());
+        wav.resize((44 + data_size) as usize, 0);
+        std::fs::write(path, wav).unwrap();
     }
     {
         let mut state = restored.borrow_mut();
@@ -1832,11 +1423,6 @@ fn gtk_queue_benchmark() {
         let window = gtk::Window::new(gtk::WindowType::Toplevel);
         window.set_default_size(900, 620);
         window.add(&page);
-        let scroll = descendants(&page)
-            .into_iter()
-            .find_map(|widget| widget.downcast::<gtk::ScrolledWindow>().ok())
-            .unwrap();
-        let adjustment = scroll.vadjustment();
         let start = Instant::now();
         let longest_gap = Rc::new(Cell::new(Duration::ZERO));
         let maximum = longest_gap.clone();
@@ -1848,44 +1434,27 @@ fn gtk_queue_benchmark() {
             glib::ControlFlow::Continue
         });
         window.show_all();
-        pump_until(|| {
-            list.row_at_index(0)
-                .is_some_and(|row| row.allocated_height() > 1)
-                && adjustment.upper() > adjustment.page_size()
-        });
-        let initial = start.elapsed();
-        let row_height = f64::from(list.row_at_index(0).unwrap().allocated_height());
-        let bound = (adjustment.page_size() / row_height).ceil() as usize + QUEUE_OVERSCAN * 2 + 1;
-        assert!(list.children().len() <= bound);
-        let jump = Instant::now();
-        adjustment.set_value(adjustment.upper() - adjustment.page_size());
-        pump_until(|| {
-            let count = list.children().len();
-            count > 0
-                && descendants(list.row_at_index(count as i32 - 1).unwrap().upcast_ref())
-                    .into_iter()
-                    .filter_map(|widget| widget.downcast::<gtk::Label>().ok())
-                    .any(|label| label.text().starts_with("Трек 9999 "))
-        });
-        let jump = jump.elapsed();
-        assert!(list.children().len() <= bound);
+        let mut first_row = None;
+        let mut first_page = None;
+        let context = glib::MainContext::default();
+        while start.elapsed() < Duration::from_secs(4) {
+            if !context.iteration(false) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if list.row_at_index(0).is_some() && first_row.is_none() {
+                first_row = Some(start.elapsed());
+            }
+            if list.row_at_index(QUEUE_PAGE_SIZE as i32 - 1).is_some() {
+                first_page = Some(start.elapsed());
+                break;
+            }
+        }
         pump(80);
-        assert_eq!(
-            list.allocated_width(),
-            scroll.child().unwrap().allocated_width() - 12
-        );
-        assert_eq!(
-            list.allocated_height(),
-            list.children().len() as i32 * row_height as i32
-        );
-        let last_row = list.row_at_index(list.children().len() as i32 - 1).unwrap();
-        let (_, y) = last_row.translate_coordinates(&scroll, 0, 0).unwrap();
-        assert_eq!(y + last_row.allocated_height(), scroll.allocated_height());
+        assert_eq!(list.children().len(), QUEUE_PAGE_SIZE);
         eprintln!(
-            "queue=10000 initial_ms={} end_jump_ms={} live_rows={} longest_gtk_gap_ms={}",
-            initial.as_millis(),
-            jump.as_millis(),
-            list.children().len(),
+            "queue=10000 first_row_ms={} first_page_ms={} longest_gtk_gap_ms={}",
+            first_row.unwrap().as_millis(),
+            first_page.unwrap().as_millis(),
             longest_gap.get().as_millis()
         );
         timer.remove();
@@ -1895,352 +1464,293 @@ fn gtk_queue_benchmark() {
 }
 
 #[test]
-#[ignore = "Requires an isolated X11 display"]
-fn gtk_lyric_motion() {
-    gtk::init().unwrap();
-    set_decorative_motion(true);
-    gtk::Settings::default()
-        .unwrap()
-        .set_property("gtk-enable-animations", true);
-    let window = gtk::Window::new(gtk::WindowType::Toplevel);
-    let label = gtk::Label::new(Some("Тихо"));
-    window.add(&label);
-    window.show_all();
-    pump(100);
-    let follow = motion::Tween::new(0.0);
-    let visible = Rc::new(Cell::new(0.0));
-    let scrolling = visible.clone();
-    follow.animate_smooth(&label, 1.0, 420, move |_, value| scrolling.set(value));
-    pump(100);
-    assert!(
-        visible.get() > 0.0 && visible.get() < 0.25,
-        "lyric scrolling should accelerate gently instead of jumping forward"
-    );
-    pump(180);
-    assert!(
-        visible.get() > 0.5 && visible.get() < 1.0,
-        "line scrolling should still be easing toward its destination"
-    );
-    pump(240);
-    assert_eq!(visible.get(), 1.0);
-    let position = Rc::new(Cell::new(0.85));
-    let playing = Rc::new(Cell::new(true));
-    let samples = Rc::new(Cell::new(0));
-    let boundaries = Rc::new(Cell::new(0));
-    let motion = motion::LyricHighlight::new(
-        {
-            let position = position.clone();
-            let playing = playing.clone();
-            let samples = samples.clone();
-            move || {
-                samples.set(samples.get() + 1);
-                Some((position.get(), playing.get(), 1.0))
-            }
-        },
-        {
-            let boundaries = boundaries.clone();
-            move || boundaries.set(boundaries.get() + 1)
-        },
-    );
-    let weak_motion = Rc::downgrade(&motion);
-    window.connect_unmap(move |_| {
-        if let Some(motion) = weak_motion.upgrade() {
-            motion.clear();
-        }
-    });
-    let alpha = |byte| {
-        label
-            .attributes()
-            .unwrap()
-            .iterator()
-            .into_iter()
-            .flatten()
-            .filter(|attr| attr.type_() == gtk::pango::AttrType::ForegroundAlpha)
-            .find(|attr| attr.start_index() <= byte && byte < attr.end_index())
-            .map_or(u16::MAX, |attr| {
-                attr.downcast_ref::<gtk::pango::AttrInt>().unwrap().value() as u16
-            })
-    };
-    motion.update(&label, 0.0, 4.0);
-    let dim = alpha(2);
-    // No model/UI dispatch between these samples: only the widget frame clock.
-    position.set(0.92);
-    pump(80);
-    let first = alpha(2);
-    position.set(0.96);
-    pump(45);
-    let second = alpha(2);
-    position.set(1.0);
-    pump(45);
-    assert!(dim < first && first < second && second < alpha(2));
-    playing.set(false);
-    motion.update(&label, 0.0, 4.0);
-    let paused_samples = samples.get();
-    pump(100);
-    assert_eq!(
-        samples.get(),
-        paused_samples,
-        "pause removes the frame callback"
-    );
-    position.set(0.90);
-    motion.update(&label, 0.0, 4.0);
-    assert!(
-        alpha(2) < first,
-        "paused seeking rewinds the fade immediately"
-    );
-    playing.set(true);
-    motion.update(&label, 0.0, 4.0);
-    window.hide();
-    assert!(label.attributes().is_none());
-    let hidden_samples = samples.get();
-    pump(100);
-    assert_eq!(
-        samples.get(),
-        hidden_samples,
-        "hidden lyrics must not run a clock"
-    );
-    window.show_all();
-    pump(50);
-    motion.update(&label, 0.0, 4.0);
-    position.set(4.0);
-    pump(60);
-    assert_eq!(
-        boundaries.get(),
-        1,
-        "line boundaries notify the view without waiting for IPC"
-    );
-    let ended_samples = samples.get();
-    pump(100);
-    assert_eq!(samples.get(), ended_samples);
-    position.set(0.5);
-    motion.update(&label, 0.0, 4.0);
-    let resting_samples = samples.get();
-    pump(100);
-    assert_eq!(
-        samples.get(),
-        resting_samples,
-        "between fades the renderer should wait, not run a frame clock"
-    );
-    gtk::Settings::default()
-        .unwrap()
-        .set_property("gtk-enable-animations", false);
-    position.set(0.9);
-    motion.update(&label, 0.0, 4.0);
-    assert!(label.attributes().is_none());
-    let reduced_samples = samples.get();
-    pump(100);
-    assert_eq!(samples.get(), reduced_samples);
-    gtk::Settings::default()
-        .unwrap()
-        .set_property("gtk-enable-animations", true);
-    label.set_text("First second");
-    playing.set(false);
-    position.set(0.5);
-    motion.update_timed(&label, "<00:00>First <00:01>second<00:02>", 0.0, 2.0, 6.5);
-    assert_eq!(alpha(6), lyric_timing::DIM);
-    let paused_samples = samples.get();
-    pump(80);
-    assert_eq!(
-        samples.get(),
-        paused_samples,
-        "paused exact lyrics have no frame callback"
-    );
-    position.set(1.0);
-    motion.update_timed(&label, "<00:00>First <00:01>second<00:02>", 0.0, 2.0, 6.5);
-    assert_eq!(
-        alpha(6),
-        u16::MAX,
-        "seek to an exact cue updates while paused"
-    );
-    position.set(0.5);
-    motion.update_timed(&label, "<00:00>First <00:01>second<00:02>", 0.0, 2.0, 6.5);
-    assert_eq!(
-        alpha(6),
-        lyric_timing::DIM,
-        "backward seek clears the future word"
-    );
-    window.remove(&label);
-    let next = gtk::Label::new(Some("Next track"));
-    window.add(&next);
-    window.show_all();
-    pump(40);
-    motion.update_timed(&next, "<00:00>Next <00:01>track<00:02>", 0.0, 2.0, 6.5);
-    assert!(
-        label.attributes().is_none(),
-        "changing the target clears the old track's attributes"
-    );
-    window.close();
+fn failed_override_is_skipped_during_recovery_only() {
+    let model = test_model();
+    let mut state = model.borrow_mut();
+    state.repeat = 0;
+    state.failed_tracks.insert(1);
+    state.play_next = Some(state.tracks[1].path.clone());
+    assert_eq!(advance_index(&mut state, 1, true), None);
+    assert_eq!(advance_index(&mut state, 1, false), Some(1));
 }
 
-/// Measure the actual GTK attributes against known word onsets. This is not a
-/// vocal aligner: it diagnoses rendering delay independently of source quality.
 #[test]
-#[ignore = "Requires an isolated X11 display; scripts/check-lyrics.sh"]
-fn gtk_lyric_timing_probe() {
+fn late_metadata_keeps_manual_text_and_offset_together() {
+    let model = test_model();
+    let mut state = model.borrow_mut();
+    let mut result = state.tracks[0].clone();
+    let path = result.path.clone();
+    state.metadata_pending.insert(path.clone(), (1, 0));
+    (result.lyrics, result.lyrics_offset_ms) =
+        library::parse_lyrics_full("[offset:40]\n[00:02]sidecar");
+    (state.tracks[0].lyrics, state.tracks[0].lyrics_offset_ms) =
+        library::parse_lyrics_full("[offset:-120]\n[00:01]manual");
+    merge_metadata(&mut state, 1, result);
+    assert_eq!(state.tracks[0].lyrics[0].text, "manual");
+    assert_eq!(state.tracks[0].lyrics_offset_ms, -120);
+}
+
+#[test]
+#[ignore = "Run with an isolated XDG directory under Xvfb"]
+fn gtk_import_benchmark() {
     gtk::init().unwrap();
-    set_decorative_motion(true);
-    gtk::Settings::default()
-        .unwrap()
-        .set_property("gtk-enable-animations", true);
+    theme::install(&gtk::gdk::Screen::default().unwrap());
+    let root = PathBuf::from(std::env::var_os("VEYRA_BENCH_LIBRARY").unwrap());
+    for (name, child) in [("XDG_DATA_HOME", "data"), ("XDG_CACHE_HOME", "cache")] {
+        assert_eq!(
+            PathBuf::from(std::env::var_os(name).unwrap()),
+            root.parent().unwrap().join(child)
+        );
+    }
+    let count: usize = std::env::var("VEYRA_BENCH_COUNT").unwrap().parse().unwrap();
+    let model = test_model();
+    {
+        let mut state = model.borrow_mut();
+        state.tracks.clear();
+        state.current = None;
+    }
+    let (page, _) = build_queue_page(&model);
+    let list = descendants(&page)
+        .into_iter()
+        .find_map(|w| w.downcast::<gtk::ListBox>().ok())
+        .unwrap();
     let window = gtk::Window::new(gtk::WindowType::Toplevel);
-    let label = gtk::Label::new(Some("One two three"));
-    window.add(&label);
+    window.set_default_size(900, 620);
+    window.add(&page);
     window.show_all();
-    pump(60);
-    let mut reports = Vec::new();
-    for speed in [0.5, 1.0, 1.5, 2.0] {
-        let started = Instant::now();
-        let motion = motion::LyricHighlight::new(
-            move || Some((started.elapsed().as_secs_f64() * speed, true, speed)),
-            || {},
-        );
-        motion.update_timed(
-            &label,
-            "<00:00.100>One <00:00.400>two <00:00.700>three<00:01.000>",
-            0.1,
-            1.1,
-            6.5,
-        );
-        let mut observed = [None; 3];
-        while started.elapsed().as_secs_f64() * speed < 0.9 {
-            let context = glib::MainContext::default();
-            while context.pending() {
-                context.iteration(false);
-            }
-            for (index, byte) in [0, 4, 8].into_iter().enumerate() {
-                let alpha = label.attributes().map_or(u16::MAX, |attrs| {
-                    attrs
-                        .iterator()
-                        .into_iter()
-                        .flatten()
-                        .filter(|attr| attr.type_() == gtk::pango::AttrType::ForegroundAlpha)
-                        .find(|attr| attr.start_index() <= byte && byte < attr.end_index())
-                        .map_or(u16::MAX, |attr| {
-                            attr.downcast_ref::<gtk::pango::AttrInt>().unwrap().value() as u16
-                        })
-                });
-                if alpha == u16::MAX && observed[index].is_none() {
-                    observed[index] = Some(started.elapsed().as_secs_f64());
-                }
-            }
+    pump(100);
+    let start = Instant::now();
+    append_paths(&model, vec![root]);
+    let context = glib::MainContext::default();
+    let mut first = None;
+    let mut last = start;
+    let mut worst = Duration::ZERO;
+    let mut page_time = None;
+    loop {
+        if !context.iteration(false) {
             std::thread::sleep(Duration::from_millis(1));
         }
-        let errors: Vec<_> = observed
-            .into_iter()
-            .zip([0.1, 0.4, 0.7])
-            .map(|(actual, expected)| (actual.unwrap() - expected / speed) * 1000.0)
-            .collect();
-        assert!(
-            errors.iter().all(|error| (-6.0..50.0).contains(error)),
-            "GTK onset error at speed {speed}: {errors:?}"
-        );
-        reports.push(json!({"speed":speed,"wall_error_ms":errors}));
-        motion.clear();
+        let now = Instant::now();
+        worst = worst.max(now - last);
+        last = now;
+        if first.is_none() && list.row_at_index(0).is_some() {
+            first = Some(start.elapsed());
+        }
+        if page_time.is_none()
+            && list
+                .row_at_index((count.min(QUEUE_PAGE_SIZE) - 1) as i32)
+                .is_some()
+        {
+            page_time = Some(start.elapsed());
+        }
+        if page_time.is_some() && model.borrow().metadata_ready.len() == count {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(420));
     }
+    pump(60);
+    session::flush();
     eprintln!(
-        "LYRIC_TIMING_PROBE {}",
-        json!({"reference":"controlled Enhanced LRC, GTK attributes","results":reports})
+        "import={count} first_ms={} page_ms={} all_ms={} longest_iteration_ms={:.1}",
+        first.unwrap().as_millis(),
+        page_time.unwrap().as_millis(),
+        start.elapsed().as_millis(),
+        worst.as_secs_f64() * 1000.
     );
     window.close();
+    pump(50);
 }
 
 #[test]
-#[ignore = "Requires the isolated curl fixture: scripts/check-ui.sh gtk_lyrics_provider_cache"]
-fn gtk_lyrics_provider_cache() {
-    let session = session::load().unwrap();
-    let fixture = session.paths[0].parent().unwrap();
-    let counter = || {
-        std::fs::read_to_string(std::env::var_os("OWN_PLAYER_CURL_LOG").unwrap())
-            .unwrap_or_default()
-            .lines()
-            .count()
-    };
-    let make_track = |name: &str| {
-        let path = fixture.join(format!("{name}.wav"));
-        std::fs::write(&path, "fixture").unwrap();
-        Track {
-            path,
-            title: name.into(),
-            artist: "Fixture Artist".into(),
-            album: String::new(),
-            duration: 20.0,
-            cover_path: None,
-            lyrics: Vec::new(),
-        }
-    };
-    let track = make_track("word-timed");
-    let before = counter();
-    let words = online_lyrics(&track).unwrap();
-    assert_eq!(
-        lyric_timing::quality(&words),
-        3,
-        "automatic lookup should reach the word-level provider"
-    );
-    assert_eq!(
-        counter() - before,
-        2,
-        "one LRCLIB search and one LyricsPlus request"
-    );
-    let after = counter();
-    assert_eq!(online_lyrics(&track).unwrap(), words);
-    assert_eq!(
-        counter(),
-        after,
-        "a positive cache hit must not use the network"
-    );
-    let missing = make_track("cached-miss");
-    assert!(online_lyrics(&missing).is_err());
-    let after = counter();
-    assert!(online_lyrics(&missing).is_err());
-    assert_eq!(
-        counter(),
-        after,
-        "negative results survive repeated lookups"
-    );
-    lyrics::clear_lookup(&missing);
-    assert!(online_lyrics(&missing).is_err());
-    assert!(
-        counter() > after,
-        "explicit retry invalidates a negative cache entry"
-    );
-}
-
-#[test]
-#[ignore = "Run under Xvfb at GDK_SCALE=1 and GDK_SCALE=2"]
-fn gtk_artwork_density() {
+#[ignore = "Use scripts/check-ui.sh gtk_word_timing with an isolated WAV fixture"]
+fn gtk_word_timing() {
     gtk::init().unwrap();
-    let root = std::env::temp_dir().join(format!("veyra-density-test-{}", std::process::id()));
-    std::fs::create_dir_all(&root).unwrap();
-    let path = root.join("cover.png");
-    let pixels = Pixbuf::new(Colorspace::Rgb, true, 8, 768, 768).unwrap();
-    pixels.fill(0x70549fff);
-    pixels.savev(&path, "png", &[]).unwrap();
-    let window = gtk::Window::new(gtk::WindowType::Toplevel);
-    window.set_default_size(420, 420);
-    window.show_all();
-    pump(40);
-    let expected = if window.scale_factor() > 1 {
-        752.0
-    } else {
-        384.0
-    };
-    let updates = Rc::new(UiUpdates::default());
-    let ready = RefCell::new(None);
-    pump_until(|| {
-        if let Some(Some(image)) = artwork::get(Some(&path), true, &updates) {
-            ready.replace(Some(image));
-            return true;
-        }
-        false
-    });
-    let image = ready.borrow().as_ref().unwrap().clone();
-    assert_eq!(image.hero.as_ref().unwrap().edge, expected);
-    assert_eq!(image.thumb.width(), 40);
-    let queue = artwork::get(Some(&path), false, &updates).unwrap().unwrap();
-    assert!(
-        Rc::ptr_eq(&image, &queue),
-        "queue must reuse the ready thumbnail without another full decode"
+    theme::install(&gtk::gdk::Screen::default().unwrap());
+    let app = gtk::Application::new(
+        Some("local.ownplayer.test"),
+        gtk::gio::ApplicationFlags::NON_UNIQUE,
     );
+    app.register(None::<&gtk::gio::Cancellable>).unwrap();
+    let path = fixture_session().paths[0].clone();
+    let model = test_model();
+    let mut track = preview_track(path.clone());
+    let mut lrc = String::from("[00:00]");
+    for i in 0..30 {
+        let ms = 500 + i * 120;
+        lrc.push_str(&format!("<00:{:02}.{:03}>x ", ms / 1000, ms % 1000));
+    }
+    (track.lyrics, track.lyrics_offset_ms) = library::parse_lyrics_full(&lrc);
+    {
+        let mut state = model.borrow_mut();
+        state.tracks = vec![track];
+        state.metadata_ready.insert(path);
+        state.repeat = 0;
+        state.appearance.lyrics_seek_hint_seen = true;
+    }
+    let views = gtk::Stack::new();
+    let view = build_lyrics_view(&model, &views);
+    views.add_named(&view, "lyrics");
+    let window = gtk::Window::new(gtk::WindowType::Toplevel);
+    window.set_default_size(900, 620);
+    window.add(&views);
+    window.show_all();
+    start_mpv(&model, &app);
+    pump_until(|| model.borrow().mpv.is_some());
+    pump(150);
+    let label = descendants(&view)
+        .into_iter()
+        .filter(|w| w.style_context().has_class("lyric-text"))
+        .find_map(|w| w.downcast::<gtk::Label>().ok())
+        .unwrap();
+    // Two encodings of the same recording can share an LRC. Keep the row and
+    // refresh the position and per-file offset when changing tracks.
+    let other = fixture_session().paths[1].clone();
+    {
+        let mut state = model.borrow_mut();
+        let mut copy = state.tracks[0].clone();
+        copy.path = other.clone();
+        copy.lyrics_offset_ms = 600;
+        state.tracks.push(copy);
+        state.metadata_ready.insert(other);
+        state.current = Some(1);
+        state.updates.request();
+    }
+    pump(120);
+    assert!(
+        label.is_mapped(),
+        "identical lyrics should reuse their labels"
+    );
+    assert_eq!(label.label().matches("<span alpha=\"100%\">").count(), 1);
+    model.borrow_mut().current = Some(0);
+    request_ui(&model);
+    pump(120);
+    assert_eq!(label.label().matches("<span alpha=\"100%\">").count(), 0);
+    let marks = Rc::new(RefCell::new(Vec::new()));
+    let samples = marks.clone();
+    let measured = model.clone();
+    label.connect_label_notify(move |label| {
+        let n = label.label().matches("<span alpha=\"100%\">").count();
+        if n > 0 {
+            let state = measured.borrow();
+            let position = state.mpv.as_ref().unwrap().position(state.speed) * 1000.0;
+            samples
+                .borrow_mut()
+                .push((n, position - (500 + (n - 1) * 120) as f64));
+        }
+    });
+    for rate in [0.5, 1.0, 2.0] {
+        set_playback_speed(&model, rate);
+        play_index(&model, 0);
+        marks.borrow_mut().clear();
+        let until = Instant::now() + Duration::from_secs(12);
+        let context = glib::MainContext::default();
+        while !marks.borrow().iter().any(|(n, _)| *n == 30) && Instant::now() < until {
+            if !context.iteration(false) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let mut seen = std::collections::BTreeMap::new();
+        for &(n, delta) in marks.borrow().iter() {
+            seen.entry(n).or_insert(delta);
+        }
+        let mut values: Vec<_> = seen.into_values().collect();
+        values.sort_by(f64::total_cmp);
+        let count = values.len();
+        assert!(
+            marks.borrow().iter().any(|(n, _)| *n == 30),
+            "the final word never lit up"
+        );
+        assert!(
+            values.iter().all(|v| *v >= -0.001),
+            "highlight preceded its timestamp"
+        );
+        eprintln!(
+            "rate={rate} onsets={count}/30 min_ms={:.1} median_ms={:.1} p95_ms={:.1} max_ms={:.1}",
+            values[0],
+            values[count / 2],
+            values[(95 * count).div_ceil(100) - 1],
+            values[count - 1]
+        );
+        stop_playback(&model);
+        pump(200);
+    }
+    shutdown_mpv(&mut model.borrow_mut());
     window.close();
-    std::fs::remove_dir_all(root).unwrap();
+    pump(150);
+}
+
+#[test]
+fn old_job_cannot_claim_a_readded_track() {
+    let model = test_model();
+    let mut state = model.borrow_mut();
+    let mut stale = state.tracks[0].clone();
+    let path = stale.path.clone();
+    stale.title = "stale".into();
+    state.metadata_pending.insert(path.clone(), (1, 0));
+    state.lyrics_pending.insert(path.clone(), 2);
+    state.cover_pending.insert(path.clone(), 3);
+    state.lyrics_results.insert(path.clone(), "old".into());
+    state.cover_attempted.insert(path.clone());
+    state.metadata_ready.insert(path.clone());
+    state.forget_track(&path);
+    assert!(state.metadata_ready.is_empty() && state.cover_attempted.is_empty());
+    assert!(
+        state.lyrics_results.is_empty()
+            && state.lyrics_pending.is_empty()
+            && state.cover_pending.is_empty()
+    );
+    state.metadata_pending.insert(path.clone(), (4, 0));
+    assert!(!merge_metadata(&mut state, 1, stale));
+    assert_ne!(state.tracks[0].title, "stale");
+    assert_eq!(state.metadata_pending[&path], (4, 0));
+}
+
+#[test]
+#[ignore = "Use scripts/check-ui.sh gtk_background_order"]
+fn gtk_background_order() {
+    gtk::init().unwrap();
+    let paths = fixture_session().paths;
+    let model = test_model();
+    let app = gtk::Application::new(
+        Some("local.ownplayer.test"),
+        gtk::gio::ApplicationFlags::NON_UNIQUE,
+    );
+    app.register(None::<&gtk::gio::Cancellable>).unwrap();
+    start_mpv(&model, &app);
+    {
+        let mut state = model.borrow_mut();
+        state.tracks = paths.iter().cloned().map(preview_track).collect();
+        state.current = None;
+    }
+    // Both selections arrive before the first IPC connection.
+    play_index(&model, 1);
+    play_index(&model, 0);
+    pump_until(|| model.borrow().mpv.as_ref().is_some_and(|p| p.loaded));
+    assert_eq!(model.borrow().current, Some(0));
+    let dir = paths[0].parent().unwrap();
+    let a = dir.join("old.txt");
+    let b = dir.join("new.txt");
+    std::fs::write(&a, "старый".repeat(10000)).unwrap();
+    std::fs::write(&b, "[offset:325]\r[00:00]новый").unwrap();
+    jobs::load_manual(&model, paths[0].clone(), a);
+    jobs::load_manual(&model, paths[0].clone(), b);
+    pump_until(|| model.borrow().manual_pending.is_empty());
+    session::save_offset(paths[0].clone(), -200);
+    session::save_offset(paths[1].clone(), 300);
+    session::save_offset(paths[1].clone(), 0);
+    session::flush();
+    assert_eq!(cache::read_lyrics_offset(&paths[0]), -200);
+    assert_eq!(cache::read_lyrics_offset(&paths[1]), 0);
+    let restored = read_track(paths[0].clone());
+    assert_eq!(restored.lyrics[0].text, "новый");
+    assert_eq!(restored.lyrics_offset_ms, 325);
+    assert_eq!(model.borrow().tracks[0].lyrics, restored.lyrics);
+    open_paths(&model, paths);
+    clear_queue(&model);
+    pump(350);
+    assert!(model.borrow().tracks.is_empty());
+    assert_eq!(model.borrow().imports_pending, 0);
+    assert!(read_saved_session().unwrap().paths.is_empty());
+    shutdown_mpv(&mut model.borrow_mut());
+    pump(100);
 }

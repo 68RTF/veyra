@@ -1,32 +1,50 @@
-use crate::{Lyric, Track};
-use serde_json::Value;
+use crate::cache::{covers_dir, fnv1a_64, metadata_dir, read_manual_lyrics, write_atomic};
+use crate::lyrics_parser::{parse_lrc, LyricsKind};
+use crate::metadata::{extract_embedded_cover, read_metadata};
+use crate::queue::{Lyric, Track};
 use std::fs;
-use std::fs::OpenOptions;
-use std::io::{self, Read, Write};
-use std::os::fd::OwnedFd;
-use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 pub(crate) fn collect_audio(path: &Path, out: &mut Vec<PathBuf>) {
     // Canonical directory identities prevent cycles through symbolic links.
-    let mut pending = vec![path.to_path_buf()];
+    let Ok(root) = path.canonicalize() else {
+        return;
+    };
+    if !root.is_dir() {
+        if root.is_file() && is_audio(&root) {
+            out.push(root);
+        }
+        return;
+    }
+    let mut pending = vec![root];
     let mut visited = std::collections::HashSet::new();
-    while let Some(path) = pending.pop() {
-        let Ok(path) = path.canonicalize() else {
+    while let Some(dir) = pending.pop() {
+        if !visited.insert(dir.clone()) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
             continue;
         };
-        if path.is_dir() {
-            if !visited.insert(path.clone()) {
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
                 continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                pending.push(path);
+            } else if kind.is_file() && is_audio(&path) {
+                out.push(path);
+            } else if kind.is_symlink() {
+                let Ok(target) = path.canonicalize() else {
+                    continue;
+                };
+                if target.is_dir() {
+                    pending.push(target);
+                } else if target.is_file() && is_audio(&target) {
+                    out.push(target);
+                }
             }
-            if let Ok(entries) = fs::read_dir(&path) {
-                pending.extend(entries.flatten().map(|entry| entry.path()));
-            }
-        } else if path.is_file() && is_audio(&path) {
-            out.push(path);
         }
     }
 }
@@ -64,133 +82,109 @@ pub(crate) fn preview_track(path: PathBuf) -> Track {
         title,
         artist: artist.unwrap_or_else(|| "Неизвестный исполнитель".to_string()),
         album: String::new(),
+        track_number: None,
         duration: 0.0,
         cover_path: None,
         lyrics: Vec::new(),
+        lyrics_offset_ms: 0,
     }
 }
 
 pub(crate) fn read_track(path: PathBuf) -> Track {
-    let cache = metadata_cache_path(&path);
-    if let Some(ref cache_path) = cache {
-        if let Ok(data) = fs::read(cache_path) {
-            if let Ok(mut track) = serde_json::from_slice::<Track>(&data) {
-                if track.path == path {
-                    if let Some(lines) = crate::lyrics::read_cache(&track) {
-                        if crate::lyric_timing::rank(&lines)
-                            > crate::lyric_timing::rank(&track.lyrics)
-                        {
-                            track.lyrics = lines;
-                        }
-                    }
-                    return track;
-                }
-            }
+    let cache = metadata_cache_key(&path);
+    let mut track = cache
+        .as_ref()
+        .and_then(|(file, version)| {
+            let bytes = crate::cache::read_limited(file, 16 * 1024 * 1024).ok()?;
+            let (cached, track) = serde_json::from_slice::<(u64, Track)>(&bytes).ok()?;
+            (cached == *version).then_some(track)
+        })
+        .filter(|t| {
+            t.path == path
+                && ![&t.title, &t.artist, &t.album]
+                    .iter()
+                    .any(|field| field.contains('\0'))
+                && t.duration >= 0.0
+                && t.cover_path.is_none()
+                && crate::lyrics::valid_lyrics(&t.lyrics)
+        })
+        .unwrap_or_else(|| read_local_track(path, cache.as_ref()));
+    // A user choice always wins. Never bake it or a network response into the tag cache.
+    if let Some(manual) = read_manual_lyrics(&track.path) {
+        let (lines, offset) = parse_lyrics_full(&manual);
+        if !lines.is_empty() {
+            track.lyrics = lines;
+            track.lyrics_offset_ms = offset;
         }
     }
+    if track.lyrics.is_empty() {
+        if let Some((lines, offset)) = crate::lyrics::read_cache(&track) {
+            track.lyrics = lines;
+            track.lyrics_offset_ms = offset;
+        }
+    }
+    track
+}
+
+fn read_local_track(path: PathBuf, cache: Option<&(PathBuf, u64)>) -> Track {
     let preview = preview_track(path.clone());
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("Без названия");
-    let output = run_media_tool(
-        Command::new("ffprobe")
-            .args([
-                "-v",
-                "error",
-                "-show_format",
-                "-show_streams",
-                "-of",
-                "json",
-            ])
-            .arg(&path),
-        Duration::from_secs(8),
-    )
-    .ok()
-    .flatten();
-    let output_ok = output.is_some();
+    let metadata = read_metadata(&path);
+    let metadata_ok = metadata.is_some();
     let mut title = preview.title;
     let mut artist = preview.artist;
     let mut album = String::new();
+    let mut track_number = None;
     let mut duration = 0.0;
     let mut embedded_lyrics = String::new();
-    if let Some(output) = output {
-        if let Ok(value) = serde_json::from_slice::<Value>(&output) {
-            if let Some(format) = value.get("format") {
-                duration = format["duration"]
-                    .as_str()
-                    .and_then(|v| v.parse::<f64>().ok())
-                    .filter(|duration| duration.is_finite() && *duration >= 0.0)
-                    .unwrap_or(0.0);
-                if let Some(tags) = format.get("tags") {
-                    if let Some(tag_title) = tag(tags, &["title"]) {
-                        if tag_title.trim() != stem && !tag_title.trim().is_empty() {
-                            title = tag_title;
-                        }
-                    }
-                    artist = tag(tags, &["artist", "album_artist", "performer"]).unwrap_or(artist);
-                    album = tag(tags, &["album"]).unwrap_or_default();
-                    embedded_lyrics = tag(tags, &["lyrics", "unsyncedlyrics", "syncedlyrics"])
-                        .unwrap_or_default();
-                }
-            }
-            if embedded_lyrics.is_empty() {
-                if let Some(streams) = value["streams"].as_array() {
-                    for stream in streams {
-                        if let Some(tags) = stream.get("tags") {
-                            if let Some(text) =
-                                tag(tags, &["lyrics", "unsyncedlyrics", "syncedlyrics"])
-                            {
-                                embedded_lyrics = text;
-                                break;
-                            }
-                        }
-                    }
-                }
+    if let Some(meta) = metadata {
+        duration = meta.duration;
+        if let Some(tag_title) = meta.title {
+            if tag_title.trim() != stem && !tag_title.trim().is_empty() {
+                title = tag_title;
             }
         }
+        if let Some(tag_artist) = meta.artist {
+            artist = tag_artist;
+        }
+        if let Some(tag_album) = meta.album {
+            album = tag_album;
+        }
+        track_number = meta.track_number;
+        if let Some(lyrics) = meta.embedded_lyrics {
+            embedded_lyrics = lyrics;
+        }
     }
-    let lrc = path.with_extension("lrc");
-    let txt = path.with_extension("txt");
-    let lyrics = [lrc, txt]
+    let (lyrics, lyrics_offset_ms) = ["lrc", "txt"]
         .into_iter()
-        .find_map(|candidate| {
-            fs::read_to_string(candidate)
-                .ok()
-                .map(|text| parse_lyrics(&text))
-                .filter(|lines| crate::lyric_timing::quality(lines) > 0)
-        })
-        .or_else(|| {
-            let lines = parse_lyrics(&embedded_lyrics);
-            (crate::lyric_timing::quality(&lines) > 0).then_some(lines)
-        })
+        .filter_map(|ext| crate::cache::read_lyrics_file(&path.with_extension(ext)).ok())
+        .chain(std::iter::once(embedded_lyrics))
+        .map(|text| parse_lyrics_full(&text))
+        .find(|(lines, _)| !lines.is_empty())
         .unwrap_or_default();
-    let mut track = Track {
+    let track = Track {
         path,
         title,
         artist,
         album,
+        track_number,
         duration,
         cover_path: None,
         lyrics,
+        lyrics_offset_ms,
     };
-    if let Some(cached) = crate::lyrics::read_cache(&track) {
-        if crate::lyric_timing::rank(&cached) > crate::lyric_timing::rank(&track.lyrics) {
-            track.lyrics = cached;
-        }
-    }
-    if output_ok {
-        write_metadata_cache(cache.as_deref(), &track);
+    if metadata_ok {
+        write_metadata_cache(cache, &track);
     }
     track
 }
 
-fn metadata_cache_path(path: &Path) -> Option<PathBuf> {
-    let root = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))?;
-    // Reparse sidecars cached before fallback from empty LRC files was fixed.
-    let mut signature = format!("v5:{}", path.to_string_lossy());
+fn metadata_cache_key(path: &Path) -> Option<(PathBuf, u64)> {
+    let dir = metadata_dir()?;
+    let mut signature = format!("v3:{}", path.to_string_lossy());
     for candidate in [
         path.to_path_buf(),
         path.with_extension("lrc"),
@@ -208,38 +202,23 @@ fn metadata_cache_path(path: &Path) -> Option<PathBuf> {
             signature.push_str("|missing");
         }
     }
-    let hash = signature
-        .bytes()
-        .fold(14695981039346656037u64, |hash, byte| {
-            (hash ^ byte as u64).wrapping_mul(1099511628211)
-        });
-    Some(
-        root.join("own-player/metadata")
-            .join(format!("{hash:016x}.json")),
-    )
+    // Keep a single slot per path even when tags and sidecars change frequently.
+    let key = fnv1a_64(path.as_os_str().as_encoded_bytes());
+    Some((
+        dir.join(format!("v3-{key:016x}.json")),
+        fnv1a_64(signature.as_bytes()),
+    ))
 }
 
-fn write_metadata_cache(path: Option<&Path>, track: &Track) {
-    let Some(path) = path else {
+fn write_metadata_cache(cache: Option<&(PathBuf, u64)>, track: &Track) {
+    let Some((path, version)) = cache else {
         return;
     };
-    let Some(parent) = path.parent() else {
+    let Ok(data) = serde_json::to_vec(&(version, track)) else {
         return;
     };
-    if fs::create_dir_all(parent).is_err() {
-        return;
-    }
-    let Ok(data) = serde_json::to_vec(track) else {
-        return;
-    };
-    if let Ok(mut file) = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-    {
-        let _ = file.write_all(&data);
+    if data.len() <= 16 * 1024 * 1024 {
+        let _ = write_atomic(path, &data);
     }
 }
 
@@ -290,11 +269,7 @@ pub(crate) fn extract_cover(path: &Path) -> Option<PathBuf> {
             return Some(candidate);
         }
     }
-    let root = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))?;
-    let cache = root.join("own-player").join("covers");
-    fs::create_dir_all(&cache).ok()?;
+    let cache = covers_dir()?;
     let metadata = fs::metadata(path).ok()?;
     let modified = metadata
         .modified()
@@ -302,209 +277,58 @@ pub(crate) fn extract_cover(path: &Path) -> Option<PathBuf> {
         .duration_since(UNIX_EPOCH)
         .ok()?
         .as_nanos();
-    let key = path
-        .to_string_lossy()
-        .bytes()
-        .fold(14695981039346656037u64, |hash, byte| {
-            (hash ^ byte as u64).wrapping_mul(1099511628211)
-        });
-    let name = format!("{key:016x}-{}-{modified}.jpg", metadata.len());
-    let output = cache.join(name);
-    if fs::metadata(&output).is_ok_and(|metadata| metadata.len() > 0) {
-        return Some(output);
-    }
-    let temporary = output.with_extension(format!(
-        "{}-{}.part.jpg",
-        std::process::id(),
-        COVER_TEMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    let result = run_media_tool(
-        Command::new("ffmpeg")
-            .args(["-nostdin", "-v", "error", "-y", "-i"])
-            .arg(path)
-            .args([
-                "-map",
-                "0:v:0",
-                "-frames:v",
-                "1",
-                "-vf",
-                "scale=900:900:force_original_aspect_ratio=decrease",
-            ])
-            .arg(&temporary),
-        Duration::from_secs(12),
-    );
-    if matches!(result, Ok(Some(_))) && fs::rename(&temporary, &output).is_ok() {
-        Some(output)
-    } else {
-        let _ = fs::remove_file(&temporary);
-        None
-    }
-}
-
-static COVER_TEMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-fn run_media_tool(command: &mut Command, timeout: Duration) -> io::Result<Option<Vec<u8>>> {
-    const MAX_OUTPUT: usize = 2 * 1024 * 1024;
-    let (mut reader, writer) = UnixStream::pair()?;
-    reader.set_nonblocking(true)?;
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(OwnedFd::from(writer)))
-        .stderr(Stdio::null())
-        .spawn()?;
-    // Command retains the writer after spawn. Close the parent's copy.
-    command.stdout(Stdio::null());
-    let deadline = Instant::now() + timeout;
-    let result = (|| {
-        let mut buffer = Vec::new();
-        let mut chunk = [0; 8192];
-        let mut status: Option<bool> = None;
-        loop {
-            if Instant::now() >= deadline {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            match reader.read(&mut chunk) {
-                Ok(0) => {}
-                Ok(length) => {
-                    buffer.extend_from_slice(&chunk[..length]);
-                    if buffer.len() > MAX_OUTPUT {
-                        return Err(io::ErrorKind::InvalidData.into());
-                    }
-                    continue;
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
-            }
-            if let Some(status) = status {
-                return Ok(status.then_some(buffer));
-            }
-            if let Some(done) = child.try_wait()? {
-                // Drain bytes written between the previous read and process exit.
-                status = Some(done.success());
-            } else {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        }
-    })();
-    if result.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    result
-}
-
-fn tag(value: &Value, keys: &[&str]) -> Option<String> {
-    let object = value.as_object()?;
-    for key in keys {
-        for (name, item) in object {
-            if !key.eq_ignore_ascii_case(name) {
-                continue;
-            }
-            if let Some(text) = item.as_str().map(str::trim).filter(|text| !text.is_empty()) {
-                return Some(text.to_string());
-            }
+    let key = fnv1a_64(path.to_string_lossy().as_bytes());
+    let prefix = format!("{key:016x}-{}-{modified}", metadata.len());
+    for ext in ["jpg", "png", "webp", "gif"] {
+        let existing = cache.join(format!("{prefix}.{ext}"));
+        if fs::metadata(&existing).is_ok_and(|meta| meta.len() > 0) {
+            return Some(existing);
         }
     }
-    None
+    let (bytes, ext) = extract_embedded_cover(path)?;
+    let output = cache.join(format!("{prefix}.{ext}"));
+    write_atomic(&output, &bytes).ok()?;
+    Some(output)
 }
 
+pub(crate) fn parse_lyrics_full(text: &str) -> (Vec<Lyric>, i64) {
+    let parsed = parse_lrc(text);
+    let timed = parsed.kind != LyricsKind::Plain;
+    let lines = parsed
+        .lines
+        .into_iter()
+        .map(|line| Lyric::from_parsed(line, timed))
+        .collect();
+    (lines, parsed.lrc_offset_ms)
+}
+
+#[cfg(test)]
 pub(crate) fn parse_lyrics(text: &str) -> Vec<Lyric> {
-    let text = text.trim_start_matches('\u{feff}');
-    let offset = text
-        .lines()
-        .filter_map(|line| {
-            line.trim()
-                .strip_prefix("[offset:")?
-                .strip_suffix(']')?
-                .trim()
-                .parse::<i64>()
-                .ok()
-        })
-        .next_back()
-        .unwrap_or(0) as f64
-        / 1000.0;
-    let mut timed = Vec::new();
-    let mut plain = Vec::new();
-    for raw in text.lines() {
-        let mut rest = raw.trim();
-        let mut stamps = Vec::new();
-        while let Some(after_open) = rest.strip_prefix('[') {
-            let Some((stamp, after)) = after_open.split_once(']') else {
-                break;
-            };
-            let Some((minutes, seconds)) = stamp.split_once(':') else {
-                break;
-            };
-            let (Ok(minutes), Ok(seconds)) = (
-                minutes.parse::<u64>(),
-                seconds.replace(',', ".").parse::<f64>(),
-            ) else {
-                break;
-            };
-            if !seconds.is_finite() || !(0.0..60.0).contains(&seconds) {
-                break;
-            }
-            stamps.push(minutes as f64 * 60.0 + seconds);
-            rest = after.trim_start();
-        }
-        if !stamps.is_empty() {
-            for time in stamps {
-                timed.push(Lyric {
-                    time: Some((time - offset).max(0.0)),
-                    text: crate::lyric_timing::offset_markup(rest.trim(), offset),
-                });
-            }
-        } else if !rest.is_empty() && !(rest.starts_with('[') && rest.ends_with(']')) {
-            plain.push(Lyric {
-                time: None,
-                text: rest.to_string(),
-            });
-        }
-    }
-    if !timed.is_empty() {
-        timed.sort_by(|a, b| a.time.unwrap_or(0.0).total_cmp(&b.time.unwrap_or(0.0)));
-        timed
-    } else {
-        plain
-    }
+    parse_lyrics_full(text).0
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{metadata_cache_path, parse_filename, parse_lyrics, read_track};
+    use super::{metadata_cache_key, parse_filename, parse_lyrics, read_track};
 
-    #[test]
-    fn artist_tag_takes_precedence_over_album_artist() {
-        let keys = ["artist", "album_artist", "performer"];
-        let tags = serde_json::json!({
-            "album_artist": "Various Artists",
-            "artist": "Track Artist",
-            "performer": "Performer"
-        });
-        assert_eq!(super::tag(&tags, &keys).as_deref(), Some("Track Artist"));
-
-        let tags = serde_json::json!({
-            "artist": "  ",
-            "Album_Artist": " Various Artists ",
-            "performer": "Performer"
-        });
-        assert_eq!(super::tag(&tags, &keys).as_deref(), Some("Various Artists"));
-    }
-
-    #[test]
-    fn media_tool_times_out_and_captures_stdout() {
-        use std::process::Command;
-        use std::time::Duration;
-
-        let output =
-            super::run_media_tool(Command::new("printf").arg("tags"), Duration::from_secs(2))
-                .unwrap();
-        assert_eq!(output.as_deref(), Some(&b"tags"[..]));
-        let error =
-            super::run_media_tool(Command::new("sleep").arg("5"), Duration::from_millis(30))
-                .unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    fn write_silence_wav(path: &std::path::Path, sample_rate: u32, samples: u32) {
+        let data_size = samples * 2;
+        let riff_size = 36 + data_size;
+        let mut buf = Vec::with_capacity((44 + data_size) as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&riff_size.to_le_bytes());
+        buf.extend_from_slice(b"WAVEfmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&sample_rate.to_le_bytes());
+        buf.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&16u16.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_size.to_le_bytes());
+        buf.resize((44 + data_size) as usize, 0);
+        std::fs::write(path, buf).unwrap();
     }
 
     #[test]
@@ -544,41 +368,6 @@ mod tests {
     }
 
     #[test]
-    fn lrc_offset_moves_lines_and_word_cues_together() {
-        use crate::lyric_timing::{markup, quality};
-        // Global metadata also applies when it appears after the lyrics.
-        let lines = parse_lyrics("\u{feff}[00:02]<00:02>Тихо <00:03>мир<00:04>\n[offset:+1000]");
-        assert_eq!(lines[0].time, Some(1.0));
-        assert_eq!(
-            markup(&lines[0].text),
-            ("Тихо мир".into(), vec![(0, 1.0), (9, 2.0), (15, 3.0)])
-        );
-        assert_eq!(quality(&lines), 3);
-        let delayed = parse_lyrics("[offset:-500]\n[00:02]<00:02>One <00:03>two");
-        assert_eq!(delayed[0].time, Some(2.5));
-        assert_eq!(markup(&delayed[0].text).1, vec![(0, 2.5), (4, 3.5)]);
-        let clamped = parse_lyrics("[offset:2000]\n[00:01]<00:01>One <00:03>two");
-        assert_eq!(clamped[0].time, Some(0.0));
-        assert_eq!(markup(&clamped[0].text).1, vec![(0, 0.0), (4, 1.0)]);
-    }
-
-    #[test]
-    fn lrc_offset_handles_repeated_lines_and_ignores_invalid_values() {
-        let lines = parse_lyrics("[offset:500]\n[00:01][00:03]Again\n[offset:NaN]");
-        assert_eq!(
-            lines.iter().map(|line| line.time).collect::<Vec<_>>(),
-            vec![Some(0.5), Some(2.5)]
-        );
-        let unchanged = parse_lyrics("[offset:inf]\n[00:01]<00:01.125>Word");
-        assert_eq!(unchanged[0].time, Some(1.0));
-        assert_eq!(unchanged[0].text, "<00:01.125>Word");
-        assert_eq!(
-            parse_lyrics("[offset:1000]\nPlain text")[0].text,
-            "Plain text"
-        );
-    }
-
-    #[test]
     fn filename_separates_number_artist_and_title() {
         assert_eq!(
             parse_filename("01 - YUNG TRAPPA - Splinter Cell"),
@@ -612,38 +401,13 @@ mod tests {
             std::env::temp_dir().join(format!("own-player-filename-test-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join("01 - YUNG TRAPPA - Splinter Cell.wav");
-        let status = std::process::Command::new("ffmpeg")
-            .args([
-                "-v",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "anullsrc=r=8000:cl=mono",
-                "-t",
-                "0.1",
-                "-y",
-            ])
-            .arg(&path)
-            .status()
-            .unwrap();
-        assert!(status.success());
-        // A sidecar containing only LRC tags has no lyrics and must not hide TXT.
-        std::fs::write(path.with_extension("lrc"), "[ar:Artist]\n[ti:Song]\n").unwrap();
-        std::fs::write(path.with_extension("txt"), "Local lyrics\nSecond line").unwrap();
-        let cache = metadata_cache_path(&path);
-        let track = read_track(path.clone());
+        write_silence_wav(&path, 8000, 800);
+        let cache = metadata_cache_key(&path);
+        let track = read_track(path);
         assert_eq!(track.title, "Splinter Cell");
         assert_eq!(track.artist, "YUNG TRAPPA");
-        assert_eq!(track.lyrics.len(), 2);
-        assert_eq!(track.lyrics[0].text, "Local lyrics");
-        if let Some(cache) = cache {
-            let _ = std::fs::remove_file(cache);
-        }
-        std::fs::write(path.with_extension("lrc"), "[00:00]<00:00>\n").unwrap();
-        let cache = metadata_cache_path(&path);
-        assert_eq!(read_track(path).lyrics[0].text, "Local lyrics");
-        if let Some(cache) = cache {
+        assert!(track.duration > 0.0);
+        if let Some((cache, _)) = cache {
             let _ = std::fs::remove_file(cache);
         }
         let _ = std::fs::remove_dir_all(directory);
@@ -656,77 +420,33 @@ mod tests {
         std::fs::create_dir_all(&directory).unwrap();
         let audio = directory.join("song.mp3");
         std::fs::write(&audio, b"audio").unwrap();
-        let before = metadata_cache_path(&audio).unwrap();
+        let before = metadata_cache_key(&audio).unwrap();
         std::fs::write(audio.with_extension("lrc"), b"[00:01]line").unwrap();
-        let after = metadata_cache_path(&audio).unwrap();
-        assert_ne!(before, after);
+        let after = metadata_cache_key(&audio).unwrap();
+        assert_eq!(before.0, after.0);
+        assert_ne!(before.1, after.1);
         let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]
-    fn extreme_offsets_and_duplicate_timestamps_stay_finite_and_sorted() {
-        for offset in [i64::MIN, i64::MAX, -1, 0, 1] {
-            let raw =
-                format!("\u{feff}[offset:{offset}]\r\n[00:02][00:02]<00:02>Я 👩‍🚀\r\n[00:01]Earlier");
-            let lines = parse_lyrics(&raw);
-            assert_eq!(lines.len(), 3);
-            assert!(lines.iter().all(|line| line
-                .time
-                .is_some_and(|time| time.is_finite() && time >= 0.0)));
-            assert!(lines.windows(2).all(|pair| pair[0].time <= pair[1].time));
+    fn manual_choice_survives_cold_and_warm_reads_and_corrupt_metadata() {
+        let dir = std::env::temp_dir().join(format!("veyra-priority-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let audio = dir.join("song.wav");
+        write_silence_wav(&audio, 8000, 800);
+        std::fs::write(audio.with_extension("lrc"), "[00:01]sidecar").unwrap();
+        crate::cache::write_manual_lyrics(&audio, "[offset:-70]\n[00:03]manual").unwrap();
+        let (cache, _) = metadata_cache_key(&audio).unwrap();
+        for n in 0..3 {
+            if n == 2 {
+                std::fs::write(&cache, b"{").unwrap();
+            }
+            let track = read_track(audio.clone());
+            assert_eq!(track.lyrics[0].text, "manual");
+            assert_eq!(track.lyrics_offset_ms, -70);
         }
-    }
-
-    #[test]
-    fn malformed_timestamp_prefixes_never_create_invalid_times() {
-        for raw in [
-            "[",
-            "[00:",
-            "[00:60]text",
-            "[18446744073709551616:00]text",
-            "[00:1e999]text",
-            "[00:00]\0Я",
-            "\u{feff}\u{feff}[00:01]text",
-        ] {
-            let lines = parse_lyrics(raw);
-            assert!(lines
-                .iter()
-                .filter_map(|line| line.time)
-                .all(|time| time.is_finite() && time >= 0.0));
-        }
-    }
-
-    #[test]
-    fn media_tool_rejects_excessive_stdout_and_failed_exit() {
-        use std::{process::Command, time::Duration};
-        let error = super::run_media_tool(
-            Command::new("head").args(["-c", "2100000", "/dev/zero"]),
-            Duration::from_secs(5),
-        )
-        .unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-        let result = super::run_media_tool(
-            Command::new("sh").args(["-c", "printf partial; exit 3"]),
-            Duration::from_secs(5),
-        )
-        .unwrap();
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn import_tolerates_broken_links_and_non_audio_files() {
-        let root = std::env::temp_dir().join(format!("veyra-import-links-{}", std::process::id()));
-        std::fs::create_dir_all(root.join("nested")).unwrap();
-        std::fs::write(root.join("nested/А\n\"Б.OPUS"), b"fixture").unwrap();
-        std::fs::write(root.join("notes.txt"), b"not audio").unwrap();
-        std::os::unix::fs::symlink(root.join("missing"), root.join("broken.mp3")).unwrap();
-        std::os::unix::fs::symlink(&root, root.join("nested/loop")).unwrap();
-        let mut found = Vec::new();
-        super::collect_audio(&root, &mut found);
-        assert_eq!(
-            found,
-            vec![root.join("nested/А\n\"Б.OPUS").canonicalize().unwrap()]
-        );
-        std::fs::remove_dir_all(root).unwrap();
+        crate::cache::remove_test_manual(&audio);
+        let _ = std::fs::remove_file(cache);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

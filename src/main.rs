@@ -2,28 +2,35 @@
 use gtk::gdk_pixbuf::Colorspace;
 use gtk::gdk_pixbuf::Pixbuf;
 use gtk::prelude::*;
-use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::cell::{Cell, RefCell};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod artwork;
+mod cache;
 mod cover_art;
+mod http;
+mod jobs;
+#[cfg(test)]
+use jobs::merge_metadata;
+use jobs::{
+    append_paths, open_paths, restore_session, start_cover_job, start_lyrics_job,
+    start_metadata_job,
+};
 mod library;
-mod lyric_sources;
-mod lyric_timing;
 mod lyrics;
+mod lyrics_parser;
+mod metadata;
 mod motion;
+mod mpris;
 mod mpv;
 mod now_playing;
 mod playback_controls;
+mod queue;
 mod session;
-mod settings;
 mod shuffle;
 mod theme;
 mod track_menu;
@@ -31,37 +38,15 @@ mod ui_updates;
 mod vinyl;
 mod yandex_export;
 use library::{collect_audio, extract_cover, preview_track, read_track};
-#[cfg(test)]
 use lyrics::online_lyrics;
+use mpris::{MprisCommand, MprisHandle, MprisSnapshot, MprisTrack};
 use mpv::{Mpv, MpvProcess, ReadReady};
-use session::{Appearance, Session};
-use settings::build_settings_page;
+use queue::{next_index, peek_next_index, Lyric, Track};
+use session::{Appearance, ReplayGainMode, Session};
 use shuffle::ShuffleOrder;
 use ui_updates::UiUpdates;
 
 const PAGE_NAMES: [&str; 3] = ["Плеер", "Очередь", "Настройки"];
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct Track {
-    path: PathBuf,
-    title: String,
-    artist: String,
-    album: String,
-    duration: f64,
-    cover_path: Option<PathBuf>,
-    lyrics: Vec<Lyric>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-struct Lyric {
-    time: Option<f64>,
-    text: String,
-}
-
-struct LyricsJob {
-    token: u64,
-    cancel: Arc<AtomicBool>,
-}
 
 struct Model {
     updates: Rc<UiUpdates>,
@@ -69,60 +54,62 @@ struct Model {
     current: Option<usize>,
     library_revision: u64,
     queue_metadata_changed: std::collections::BTreeSet<usize>,
-    cover_pending: std::collections::HashMap<PathBuf, CoverLookup>,
+    next_job_id: u64,
+    import_epoch: u64,
+    last_open: u64,
+    pending_play: Option<PathBuf>,
+    lyrics_revision: u64,
+    manual_pending: std::collections::HashMap<PathBuf, u64>,
+    cover_pending: std::collections::HashMap<PathBuf, u64>,
     cover_attempted: std::collections::HashSet<PathBuf>,
     metadata_ready: std::collections::HashSet<PathBuf>,
-    metadata_pending: std::collections::HashSet<PathBuf>,
-    lyrics_pending: std::collections::HashSet<PathBuf>,
+    metadata_pending: std::collections::HashMap<PathBuf, (u64, usize)>,
+    lyrics_pending: std::collections::HashMap<PathBuf, u64>,
     lyrics_results: std::collections::HashMap<PathBuf, String>,
-    lyrics_jobs: std::collections::HashMap<PathBuf, LyricsJob>,
-    lyrics_sequence: u64,
     shuffle: bool,
     shuffle_order: ShuffleOrder,
     play_next: Option<PathBuf>,
+    gapless_next: Option<PathBuf>,
     repeat: usize,
     online_covers: bool,
     volume: f64,
     muted: bool,
     appearance: Appearance,
     speed: f64,
+    replaygain: ReplayGainMode,
     status: Option<String>,
     imports_pending: usize,
-    import_generation: u64,
     failed_tracks: std::collections::HashSet<usize>,
     mpv: Option<Mpv>,
     mpv_process: Option<MpvProcess>,
+    mpris: Option<MprisHandle>,
 }
+
+type UiState = Rc<RefCell<Option<(gtk::ApplicationWindow, Rc<RefCell<Model>>)>>>;
 
 fn request_ui(model: &Rc<RefCell<Model>>) {
     model.borrow().updates.request();
 }
 
 fn main() {
-    let args: Vec<_> = std::env::args_os().collect();
-    if args.get(1).is_some_and(|arg| arg == "lyrics-check") {
-        if let Err(error) = lyric_timing::run(&args[2..]) {
-            eprintln!("Проверка текста: {error}");
-            std::process::exit(1);
+    let mut args = vec!["veyra".to_string()];
+    for arg in std::env::args_os().skip(1) {
+        match arg.into_string() {
+            Ok(arg) => args.push(arg),
+            Err(_) => eprintln!("Пропущено имя файла вне UTF-8."),
         }
-        return;
     }
-    if args.get(1).is_some_and(|arg| arg == "ym-export") {
+    if args.get(1).map(String::as_str) == Some("ym-export") {
         if let Err(error) = yandex_export::run(&args[2..]) {
             eprintln!("Не удалось экспортировать плейлист: {error}");
             std::process::exit(1);
         }
         return;
     }
-    let Ok(args) = args
-        .into_iter()
-        .map(|arg| arg.into_string())
-        .collect::<Result<Vec<_>, _>>()
-    else {
-        eprintln!("Аргументы запуска Veyra должны быть в UTF-8.");
-        std::process::exit(1);
-    };
-    let app = gtk::Application::new(Some("local.ownplayer.desktop"), Default::default());
+    let app = gtk::Application::new(
+        Some("local.ownplayer.desktop"),
+        gtk::gio::ApplicationFlags::HANDLES_OPEN,
+    );
     app.connect_startup(|_| {
         if let Some(settings) = gtk::Settings::default() {
             settings.set_gtk_application_prefer_dark_theme(true);
@@ -131,44 +118,84 @@ fn main() {
             theme::install(&screen);
         }
     });
-    app.connect_activate(build_ui);
+    let ui_state: UiState = Rc::new(RefCell::new(None));
+    let activate_state = ui_state.clone();
+    app.connect_activate(move |app| {
+        let (window, _) = ensure_ui(app, &activate_state);
+        window.present();
+    });
+    app.connect_open(move |app, files, _| {
+        let (window, model) = ensure_ui(app, &ui_state);
+        window.present();
+        let paths: Vec<PathBuf> = files.iter().filter_map(|file| file.path()).collect();
+        if !paths.is_empty() {
+            open_paths(&model, paths);
+        }
+    });
     app.run_with_args(&args);
 }
 
+fn ensure_ui(
+    app: &gtk::Application,
+    ui_state: &UiState,
+) -> (gtk::ApplicationWindow, Rc<RefCell<Model>>) {
+    if let Some((window, model)) = ui_state.borrow().as_ref() {
+        return (window.clone(), model.clone());
+    }
+    let (window, model) = build_ui_with_model(app);
+    let clear_state = ui_state.clone();
+    window.connect_destroy(move |_| {
+        clear_state.borrow_mut().take();
+    });
+    *ui_state.borrow_mut() = Some((window.clone(), model.clone()));
+    (window, model)
+}
+
+#[cfg(test)]
 fn build_ui(app: &gtk::Application) {
     if let Some(window) = app.active_window() {
         window.present();
         return;
     }
+    let _ = build_ui_with_model(app);
+}
+
+fn build_ui_with_model(app: &gtk::Application) -> (gtk::ApplicationWindow, Rc<RefCell<Model>>) {
     let model = Rc::new(RefCell::new(Model {
         updates: Rc::default(),
         tracks: Vec::new(),
         current: None,
         library_revision: 0,
         queue_metadata_changed: Default::default(),
+        next_job_id: 0,
+        import_epoch: 0,
+        last_open: 0,
+        pending_play: None,
+        lyrics_revision: 0,
+        manual_pending: Default::default(),
         cover_pending: Default::default(),
         cover_attempted: Default::default(),
         metadata_ready: Default::default(),
         metadata_pending: Default::default(),
         lyrics_pending: Default::default(),
         lyrics_results: Default::default(),
-        lyrics_jobs: Default::default(),
-        lyrics_sequence: 0,
         shuffle: false,
         shuffle_order: ShuffleOrder::default(),
         play_next: None,
+        gapless_next: None,
         repeat: 0,
         online_covers: true,
         volume: 75.0,
         muted: false,
         appearance: Appearance::default(),
         speed: 1.0,
+        replaygain: ReplayGainMode::Off,
         status: None,
         imports_pending: 0,
-        import_generation: 0,
         failed_tracks: Default::default(),
         mpv: None,
         mpv_process: None,
+        mpris: None,
     }));
     restore_session(&model);
     let appearance = model.borrow().appearance;
@@ -176,10 +203,6 @@ fn build_ui(app: &gtk::Application) {
     theme::set_dynamic(appearance.dynamic_background);
     set_decorative_motion(appearance.animations);
     let window = gtk::ApplicationWindow::new(app);
-    set_style_class(&window, "pointer-focus", !window.gets_focus_visible());
-    window.connect_focus_visible_notify(|window| {
-        set_style_class(window, "pointer-focus", !window.gets_focus_visible());
-    });
     window.set_title("Veyra");
     window.set_default_size(1160, 760);
     window.set_size_request(640, 460);
@@ -189,7 +212,7 @@ fn build_ui(app: &gtk::Application) {
     root.set_border_width(12);
 
     let sidebar = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    sidebar.set_size_request(80, -1);
+    sidebar.set_size_request(72, -1);
     sidebar.style_context().add_class("sidebar");
 
     let brand = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -276,21 +299,13 @@ fn build_ui(app: &gtk::Application) {
     subheading.set_margin_bottom(10);
     content.pack_start(&header, false, false, 0);
 
-    let (player_page, _) = now_playing::build(&model, {
-        let pages = pages.downgrade();
-        let buttons = Rc::downgrade(&page_buttons);
-        move || {
-            if let (Some(pages), Some(buttons)) = (pages.upgrade(), buttons.upgrade()) {
-                set_page(&pages, &buttons, 1);
-            }
-        }
-    });
+    let (player_page, player_views) = now_playing::build(&model);
     let (queue_page, queue_search) = build_queue_page(&model);
     pages.add_named(&player_page, "Плеер");
     pages.add_named(&queue_page, "Очередь");
     pages.add_named(&build_settings_page(&model, &sidebar), "Настройки");
     content.pack_start(&pages, true, true, 0);
-    let controls = playback_controls::build(&model);
+    let controls = playback_controls::build(&model, &pages, &player_views);
 
     let main_column = gtk::Box::new(gtk::Orientation::Vertical, 12);
     main_column.pack_start(&content, true, true, 0);
@@ -333,7 +348,21 @@ fn build_ui(app: &gtk::Application) {
     window.connect_key_press_event(move |window, event| {
         let key = event.keyval();
         let modifiers = event.state() & gtk::accelerator_get_default_mod_mask();
-        if key == gtk::gdk::keys::constants::f && modifiers == gtk::gdk::ModifierType::CONTROL_MASK
+        let typing = window
+            .focused_widget()
+            .is_some_and(|widget| widget.is::<gtk::Editable>() || widget.is::<gtk::TextView>());
+        if (matches!(
+            key,
+            gtk::gdk::keys::constants::f
+                | gtk::gdk::keys::constants::F
+                | gtk::gdk::keys::constants::Cyrillic_a
+                | gtk::gdk::keys::constants::Cyrillic_A
+        ) && modifiers == gtk::gdk::ModifierType::CONTROL_MASK)
+            || (matches!(
+                key,
+                gtk::gdk::keys::constants::slash | gtk::gdk::keys::constants::period
+            ) && modifiers.is_empty()
+                && !typing)
         {
             if let (Some(pages), Some(buttons)) =
                 (settings_pages.upgrade(), settings_buttons.upgrade())
@@ -344,6 +373,10 @@ fn build_ui(app: &gtk::Application) {
             }
         }
         if key == gtk::gdk::keys::constants::Escape {
+            if queue_search.has_focus() {
+                window.set_focus(gtk::Widget::NONE);
+                return glib::Propagation::Stop;
+            }
             if let (Some(pages), Some(buttons)) =
                 (settings_pages.upgrade(), settings_buttons.upgrade())
             {
@@ -358,6 +391,43 @@ fn build_ui(app: &gtk::Application) {
         }
         glib::Propagation::Proceed
     });
+
+    window.drag_dest_set(
+        gtk::DestDefaults::ALL,
+        &[gtk::TargetEntry::new(
+            "text/uri-list",
+            gtk::TargetFlags::OTHER_APP,
+            0,
+        )],
+        gtk::gdk::DragAction::COPY,
+    );
+    let dnd_model = model.clone();
+    window.connect_drag_data_received(move |_, context, _, _, data, _, time| {
+        let paths: Vec<PathBuf> = data
+            .uris()
+            .into_iter()
+            .filter_map(|uri| glib::filename_from_uri(uri.as_str()).ok().map(|(p, _)| p))
+            .collect();
+        let ok = !paths.is_empty();
+        if ok {
+            append_paths(&dnd_model, paths);
+        }
+        context.drag_finish(ok, false, time);
+    });
+    let updates_window = model.borrow().updates.clone();
+    window.connect_window_state_event(move |_, event| {
+        if event
+            .changed_mask()
+            .contains(gtk::gdk::WindowState::ICONIFIED)
+        {
+            updates_window.suspend(
+                event
+                    .new_window_state()
+                    .contains(gtk::gdk::WindowState::ICONIFIED),
+            );
+        }
+        glib::Propagation::Proceed
+    });
     let model_close = model.clone();
     window.connect_delete_event(move |_, _| {
         save_session(&model_close);
@@ -366,7 +436,14 @@ fn build_ui(app: &gtk::Application) {
     });
 
     let model_destroy = model.clone();
-    window.connect_destroy(move |_| shutdown_mpv(&mut model_destroy.borrow_mut()));
+    window.connect_destroy(move |_| {
+        let mut state = model_destroy.borrow_mut();
+        state.import_epoch += 1;
+        state.manual_pending.clear();
+        state.cover_pending.clear();
+        state.lyrics_pending.clear();
+        shutdown_mpv(&mut state);
+    });
     let buttons_lifetime = page_buttons.clone();
     window.connect_destroy(move |_| buttons_lifetime.borrow_mut().clear());
     let model_count = model.clone();
@@ -386,12 +463,14 @@ fn build_ui(app: &gtk::Application) {
             subheading_update.set_visible(!text.is_empty());
         }
     });
+    start_mpris(&model, &window);
     start_mpv(&model, app);
 
     sync_stack_motion(window.upcast_ref());
     motion::animate_buttons(window.upcast_ref());
     window.show_all();
     window.set_focus(gtk::Widget::NONE);
+    (window, model)
 }
 
 fn symbolize(name: &str, size: i32) -> gtk::Image {
@@ -423,14 +502,14 @@ fn rail_button(icon: &str, label: &str, tooltip: &str, class: &str) -> gtk::Butt
     let column = gtk::Box::new(gtk::Orientation::Vertical, 4);
     column.set_halign(gtk::Align::Center);
     column.set_valign(gtk::Align::Center);
-    column.pack_start(&symbolize(icon, 24), false, false, 0);
+    column.pack_start(&symbolize(icon, 22), false, false, 0);
     column.pack_start(&gtk::Label::new(Some(label)), false, false, 0);
     button.add(&column);
     button
 }
 
 fn apply_sidebar_mode(sidebar: &gtk::Box, expanded: bool) {
-    sidebar.set_width_request(if expanded { 156 } else { 80 });
+    sidebar.set_width_request(if expanded { 156 } else { 72 });
     set_style_class(sidebar, "expanded", expanded);
     for button in sidebar
         .children()
@@ -486,30 +565,25 @@ fn set_page(pages: &gtk::Stack, buttons: &Rc<RefCell<Vec<gtk::Button>>>, index: 
     }
 }
 
-type RenderedCover = Option<(Option<PathBuf>, Option<PathBuf>, i32)>;
-
 // Keep the visible image until the selected track's cover lookup and decode settle.
 fn current_artwork(
     track: &Track,
-    rendered: &mut RenderedCover,
+    rendered: &mut Option<(Option<PathBuf>, Option<PathBuf>)>,
     state: &Model,
 ) -> Option<Option<Rc<artwork::Artwork>>> {
     let missing_cover_track = track.cover_path.is_none().then_some(&track.path);
-    let pixels = artwork::hero_pixels();
     if rendered
         .as_ref()
-        .map(|(cover, track, pixels)| (cover.as_ref(), track.as_ref(), *pixels))
-        == Some((track.cover_path.as_ref(), missing_cover_track, pixels))
-        || (missing_cover_track.is_some() && state.cover_pending.contains_key(&track.path))
+        .map(|(cover, track)| (cover.as_ref(), track.as_ref()))
+        == Some((track.cover_path.as_ref(), missing_cover_track))
     {
         return None;
     }
-    let image = artwork::get(track.cover_path.as_deref(), true, &state.updates)?;
-    *rendered = Some((
-        track.cover_path.clone(),
-        missing_cover_track.cloned(),
-        pixels,
-    ));
+    let Some(image) = artwork::get(track.cover_path.as_deref(), true, &state.updates) else {
+        // Do not display the last track's artwork while the new image decodes.
+        return rendered.take().map(|_| None);
+    };
+    *rendered = Some((track.cover_path.clone(), missing_cover_track.cloned()));
     Some(image)
 }
 
@@ -536,15 +610,9 @@ fn build_lyrics_view(model: &Rc<RefCell<Model>>, views: &gtk::Stack) -> gtk::Wid
     const SEEK_HINT: &str = "Двойной щелчок по строке — перейти к этому моменту";
     let overlay = gtk::Overlay::new();
     overlay.style_context().add_class("lyrics-overlay");
-    overlay.connect_size_allocate(|overlay, allocation| {
-        set_style_class(
-            overlay,
-            "compact-lyrics",
-            allocation.width() < 700 || allocation.height() < 440,
-        );
-    });
 
     let backdrop = gtk::DrawingArea::new();
+    backdrop.style_context().add_class("lyrics-backdrop");
     backdrop.set_hexpand(true);
     backdrop.set_vexpand(true);
     let backdrop_source: Rc<RefCell<Option<Pixbuf>>> = Rc::new(RefCell::new(None));
@@ -558,7 +626,7 @@ fn build_lyrics_view(model: &Rc<RefCell<Model>>, views: &gtk::Stack) -> gtk::Wid
             let allocation = area.allocation();
             let width = allocation.width() as f64;
             let height = allocation.height() as f64;
-            let radius = 20.0;
+            let radius = 28.0;
             let half_pi = std::f64::consts::FRAC_PI_2;
             cr.new_sub_path();
             cr.arc(width - radius, radius, radius, -half_pi, 0.0);
@@ -567,7 +635,7 @@ fn build_lyrics_view(model: &Rc<RefCell<Model>>, views: &gtk::Stack) -> gtk::Wid
             cr.arc(radius, radius, radius, 2.0 * half_pi, 3.0 * half_pi);
             cr.close_path();
             cr.clip();
-            // The stage supplies the rounded base. Paint only the faint artwork tint.
+            gtk::render_background(&area.style_context(), cr, 0.0, 0.0, width, height);
             for (image, opacity) in [
                 (previous.borrow(), 1.0 - mix.value()),
                 (source.borrow(), mix.value()),
@@ -585,13 +653,18 @@ fn build_lyrics_view(model: &Rc<RefCell<Model>>, views: &gtk::Stack) -> gtk::Wid
                 );
                 cr.scale(scale, scale);
                 cr.set_source_pixbuf(pixbuf, 0.0, 0.0);
-                let _ = cr.paint_with_alpha(opacity * 0.09);
+                let _ = cr.paint_with_alpha(opacity);
                 let _ = cr.restore();
             }
             glib::Propagation::Proceed
         });
     }
     overlay.add(&backdrop);
+
+    let scrim = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    scrim.style_context().add_class("lyrics-scrim");
+    overlay.add_overlay(&scrim);
+    overlay.set_overlay_pass_through(&scrim, true);
 
     let page = gtk::Box::new(gtk::Orientation::Vertical, 8);
     page.set_margin_top(16);
@@ -622,11 +695,6 @@ fn build_lyrics_view(model: &Rc<RefCell<Model>>, views: &gtk::Stack) -> gtk::Wid
     lyrics_artist.style_context().add_class("lyrics-artist");
     titles.pack_start(&lyrics_title, false, false, 0);
     titles.pack_start(&lyrics_artist, false, false, 0);
-    let sync_mode = gtk::Label::new(None);
-    sync_mode.set_xalign(0.0);
-    sync_mode.style_context().add_class("lyrics-sync-mode");
-    sync_mode.set_tooltip_text(Some("Пословные метки берутся из текста. Для построчного LRC движение внутри строки рассчитывается приблизительно."));
-    titles.pack_start(&sync_mode, false, false, 0);
     header.pack_start(&titles, true, true, 0);
     let find = gtk::Button::new();
     find.style_context().add_class("tonal-button");
@@ -637,6 +705,41 @@ fn build_lyrics_view(model: &Rc<RefCell<Model>>, views: &gtk::Stack) -> gtk::Wid
     find.add(&find_row);
     find.show_all();
     find.set_no_show_all(true);
+
+    let offset_box = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    offset_box.style_context().add_class("lyrics-offset-box");
+    offset_box.set_valign(gtk::Align::Center);
+    let offset_minus = gtk::Button::with_label("−0.1s");
+    offset_minus.style_context().add_class("lyrics-offset-btn");
+    offset_minus.set_focus_on_click(false);
+    describe_control(&offset_minus, "Сдвинуть текст позже на 0.1 с");
+    let offset_reset = gtk::Button::with_label("0.0s");
+    offset_reset
+        .style_context()
+        .add_class("lyrics-offset-value");
+    offset_reset.set_focus_on_click(false);
+    describe_control(&offset_reset, "Сбросить сдвиг синхронизации (0.0 с)");
+    let offset_plus = gtk::Button::with_label("+0.1s");
+    offset_plus.style_context().add_class("lyrics-offset-btn");
+    offset_plus.set_focus_on_click(false);
+    describe_control(&offset_plus, "Сдвинуть текст раньше на 0.1 с");
+    offset_box.pack_start(&offset_minus, false, false, 0);
+    offset_box.pack_start(&offset_reset, false, false, 0);
+    offset_box.pack_start(&offset_plus, false, false, 0);
+    offset_box.show_all();
+    offset_box.set_no_show_all(true);
+    offset_box.hide();
+
+    let load_lrc = icon_button(
+        "document-open-symbolic",
+        "Загрузить .lrc файл…",
+        "icon-button",
+    );
+    load_lrc.set_valign(gtk::Align::Center);
+    load_lrc.set_focus_on_click(false);
+
+    header.pack_start(&offset_box, false, false, 0);
+    header.pack_start(&load_lrc, false, false, 0);
     header.pack_start(&find, false, false, 0);
     page.pack_start(&header, false, false, 0);
 
@@ -674,7 +777,7 @@ fn build_lyrics_view(model: &Rc<RefCell<Model>>, views: &gtk::Stack) -> gtk::Wid
     content.pack_start(&lyrics_list, false, false, 0);
     content.pack_start(&spacer_bottom, false, false, 0);
     let lyrics_scroll = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
-    lyrics_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::External);
+    lyrics_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
     lyrics_scroll.set_overlay_scrolling(false);
     lyrics_scroll.set_shadow_type(gtk::ShadowType::None);
     lyrics_scroll.style_context().add_class("lyrics-scroll");
@@ -697,6 +800,18 @@ fn build_lyrics_view(model: &Rc<RefCell<Model>>, views: &gtk::Stack) -> gtk::Wid
     body.add_named(&lyrics_scroll, "list");
     body.set_visible_child_name("empty");
     page.pack_start(&body, true, true, 0);
+
+    let instrumental = gtk::Label::new(Some("•••"));
+    instrumental
+        .style_context()
+        .add_class("lyrics-instrumental");
+    instrumental.set_no_show_all(true);
+    instrumental.hide();
+    instrumental.set_halign(gtk::Align::Center);
+    instrumental.set_valign(gtk::Align::End);
+    instrumental.set_margin_bottom(84);
+    overlay.add_overlay(&instrumental);
+    overlay.set_overlay_pass_through(&instrumental, true);
 
     let hint = gtk::Label::new(Some(SEEK_HINT));
     hint.set_xalign(0.5);
@@ -724,26 +839,129 @@ fn build_lyrics_view(model: &Rc<RefCell<Model>>, views: &gtk::Stack) -> gtk::Wid
     let model_find = model.clone();
     find.connect_clicked(move |_| start_lyrics_job(&model_find, true));
     let updates = model.borrow().updates.clone();
+    let user_offset_ms = Rc::new(Cell::new(0_i64));
+    let offset_edits = Rc::new(RefCell::new(std::collections::HashMap::new()));
+    let displayed_path = Rc::new(RefCell::new(None::<PathBuf>));
+    let apply_offset_delta = {
+        let offset_state = user_offset_ms.clone();
+        let reset_btn = offset_reset.clone();
+        let edits = offset_edits.clone();
+        let displayed = displayed_path.clone();
+        let updates = updates.clone();
+        move |new_value: i64| {
+            let Some(path) = displayed.borrow().clone() else {
+                return;
+            };
+            let clamped = new_value.clamp(-30_000, 30_000);
+            offset_state.set(clamped);
+            reset_btn.set_label(&format_offset_secs(clamped));
+            edits.borrow_mut().insert(path.clone(), clamped);
+            session::save_offset(path, clamped);
+            updates.request();
+        }
+    };
+    offset_minus.connect_clicked({
+        let offset_state = user_offset_ms.clone();
+        let apply = apply_offset_delta.clone();
+        move |_| apply(offset_state.get() - 100)
+    });
+    offset_plus.connect_clicked({
+        let offset_state = user_offset_ms.clone();
+        let apply = apply_offset_delta.clone();
+        move |_| apply(offset_state.get() + 100)
+    });
+    offset_reset.connect_clicked({
+        let apply = apply_offset_delta;
+        move |_| apply(0)
+    });
+
+    load_lrc.connect_clicked({
+        let model = model.clone();
+        move |button| {
+            let track_path = {
+                let state = model.borrow();
+                state
+                    .current
+                    .and_then(|i| state.tracks.get(i))
+                    .map(|t| t.path.clone())
+            };
+            let Some(track_path) = track_path else {
+                return;
+            };
+            let parent = button
+                .toplevel()
+                .and_then(|widget| widget.downcast::<gtk::Window>().ok());
+            let chooser = gtk::FileChooserDialog::with_buttons(
+                Some("Выбрать файл текста (.lrc)"),
+                parent.as_ref(),
+                gtk::FileChooserAction::Open,
+                &[
+                    ("Отмена", gtk::ResponseType::Cancel),
+                    ("Загрузить", gtk::ResponseType::Accept),
+                ],
+            );
+            chooser.set_modal(true);
+            chooser.set_destroy_with_parent(true);
+            let filter = gtk::FileFilter::new();
+            filter.set_name(Some("Тексты песен (*.lrc, *.txt)"));
+            filter.add_pattern("*.[lL][rR][cC]");
+            filter.add_pattern("*.[tT][xX][tT]");
+            chooser.add_filter(filter);
+            let model = model.clone();
+            chooser.connect_response(move |chooser, response| {
+                if let Some(lrc_path) = (response == gtk::ResponseType::Accept)
+                    .then(|| chooser.filename())
+                    .flatten()
+                {
+                    jobs::load_manual(&model, track_path.clone(), lrc_path);
+                }
+                chooser.close();
+            });
+            motion::animate_buttons(chooser.upcast_ref());
+            chooser.show();
+        }
+    });
+
     let browsing_until = Rc::new(Cell::new(Instant::now()));
     let seek_browsing = browsing_until.clone();
     let explicit_seek = Rc::new(Cell::new(false));
     let row_seek = explicit_seek.clone();
     let model_play = model.clone();
+    let seek_offset = user_offset_ms.clone();
+    let seek_track = displayed_path.clone();
     lyrics_list.connect_row_activated(move |list, row| {
         let line_index = row.index() as usize;
-        let mut state = model_play.borrow_mut();
-        let time = state
-            .current
-            .and_then(|i| state.tracks.get(i))
-            .and_then(|t| t.lyrics.get(line_index))
-            .and_then(|line| line.time);
-        if let (Some(time), Some(player)) = (time, state.mpv.as_mut()) {
-            if playback_controls::seek_absolute(player, time) {
-                seek_browsing.set(Instant::now());
-                row_seek.set(true);
+        let mut seeked = None;
+        {
+            let mut state = model_play.borrow_mut();
+            let speed = state.speed;
+            let target = state
+                .current
+                .and_then(|i| state.tracks.get(i))
+                .and_then(|t| {
+                    if seek_track.borrow().as_ref() != Some(&t.path) {
+                        return None;
+                    }
+                    let line = t.lyrics.get(line_index)?;
+                    let start_ms = (line.time? * 1000.0).round() as u64;
+                    Some(lyrics_parser::seek_target_secs(
+                        start_ms,
+                        t.lyrics_offset_ms,
+                        seek_offset.get(),
+                    ))
+                });
+            if let (Some(target), Some(player)) = (target, state.mpv.as_mut()) {
+                if playback_controls::seek_absolute(player, target) {
+                    seek_browsing.set(Instant::now());
+                    row_seek.set(true);
+                    seeked = Some(player.position(speed));
+                }
             }
+            state.updates.request();
         }
-        state.updates.request();
+        if let Some(pos) = seeked {
+            emit_mpris_seeked(&model_play, pos);
+        }
         list.select_row(None::<&gtk::ListBoxRow>);
     });
     let resume = gtk::Button::with_label("К текущей строке");
@@ -840,45 +1058,23 @@ fn build_lyrics_view(model: &Rc<RefCell<Model>>, views: &gtk::Stack) -> gtk::Wid
     let lyrics_view = overlay.downgrade();
     let mut rendered_track: Option<PathBuf> = None;
     let mut rendered_cover = None;
-    let mut rendered_lines: Vec<Lyric> = Vec::new();
+    let mut rendered_revision = None;
+    let mut built_rows = 0;
+    let mut parsed_lines: Vec<lyrics_parser::LyricLine> = Vec::new();
     let mut rendered_labels = None;
     let mut focus_style: Option<(Option<usize>, bool)> = None;
-    let clock_model = Rc::downgrade(model);
-    let boundary_updates = Rc::downgrade(&updates);
-    let letter_motion = motion::LyricHighlight::new(
-        move || {
-            let model = clock_model.upgrade()?;
-            let state = model.borrow();
-            let player = state.mpv.as_ref()?;
-            Some((
-                player.position(state.speed),
-                player.loaded && !player.paused,
-                state.speed,
-            ))
-        },
-        move || {
-            if let Some(updates) = boundary_updates.upgrade() {
-                updates.request_layout();
-            }
-        },
-    );
-    for signal in ["unmap", "destroy"] {
-        let motion = Rc::downgrade(&letter_motion);
-        overlay.connect_local(signal, false, move |_| {
-            if let Some(motion) = motion.upgrade() {
-                motion.clear();
-            }
-            None
-        });
-    }
+    let mut rendered_word_highlight: Option<(usize, Option<usize>)> = None;
     let mut dynamic_background = model.borrow().appearance.dynamic_background;
     let mut synchronized = false;
+
     let mut active = None;
-    let mut lyric_times = Vec::new();
-    let mut lyric_rate = 6.5;
-    let mut last_position: Option<f64> = None;
+    let mut last_position_ms: Option<u64> = None;
+    let mut last_total_offset: i128 = 0;
     let mut snap_follow = false;
     let mut rendered_status: Option<(bool, bool, bool, Option<String>)> = None;
+    let offset_state_update = user_offset_ms.clone();
+    let offset_reset_update = offset_reset.clone();
+    let updates_for_timer = updates.clone();
 
     updates.listen(&overlay, move || {
         if !lyrics_view.upgrade().is_some_and(|view| view.is_mapped()) {
@@ -890,7 +1086,9 @@ fn build_lyrics_view(model: &Rc<RefCell<Model>>, views: &gtk::Stack) -> gtk::Wid
                 && state
                     .current
                     .and_then(|i| state.tracks.get(i))
-                    .is_some_and(|track| track.lyrics.iter().any(|line| line.time.is_some()))
+                    .is_some_and(|track| {
+                        track.lyrics.first().is_some_and(|line| line.time.is_some())
+                    })
         };
         if show_hint {
             model_update.borrow_mut().appearance.lyrics_seek_hint_seen = true;
@@ -914,7 +1112,7 @@ fn build_lyrics_view(model: &Rc<RefCell<Model>>, views: &gtk::Stack) -> gtk::Wid
         }
         if let Some(index) = state.current {
             if let Some(track) = state.tracks.get(index) {
-                let pending = state.lyrics_pending.contains(&track.path);
+                let pending = state.lyrics_pending.contains_key(&track.path);
                 let ready = state.metadata_ready.contains(&track.path);
                 let status = (
                     track.lyrics.is_empty(),
@@ -985,108 +1183,152 @@ fn build_lyrics_view(model: &Rc<RefCell<Model>>, views: &gtk::Stack) -> gtk::Wid
                 }
                 if rendered_track.as_ref() != Some(&track.path) {
                     rendered_track = Some(track.path.clone());
+                    rendered_revision = None;
+                    displayed_path.replace(Some(track.path.clone()));
+                    let saved_offset = offset_edits
+                        .borrow()
+                        .get(&track.path)
+                        .copied()
+                        .unwrap_or_else(|| cache::read_lyrics_offset(&track.path));
+                    offset_state_update.set(saved_offset);
+                    offset_reset_update.set_label(&format_offset_secs(saved_offset));
                     browsing_until.set(Instant::now());
                     scrollbar_drag.set(false);
-                    last_position = None;
+                    last_position_ms = None;
                 }
-                if rendered_lines != track.lyrics {
-                    let upgrade_only = same_lyric_shape(&rendered_lines, &track.lyrics);
-                    let was_synchronized = synchronized;
-                    rendered_lines.clone_from(&track.lyrics);
-                    lyric_rate = lyric_timing::typical_rate(&rendered_lines);
-                    lyric_times.clear();
-                    lyric_times.extend(
-                        rendered_lines
+                let rendered_lines = &track.lyrics;
+                if rendered_revision != Some(state.lyrics_revision) {
+                    rendered_revision = Some(state.lyrics_revision);
+                    last_position_ms = None;
+                    // Compare only on a new selection or revision. Identical lyrics can
+                    // keep the existing GTK rows even when the file offset changes.
+                    let timed = rendered_lines
+                        .first()
+                        .is_some_and(|line| line.time.is_some());
+                    if timed != synchronized
+                        || parsed_lines.len() != rendered_lines.len()
+                        || !rendered_lines
                             .iter()
-                            .enumerate()
-                            .filter_map(|(index, line)| line.time.map(|time| (time, index))),
-                    );
-                    lyric_times.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-                    synchronized = !lyric_times.is_empty();
-                    sync_mode.set_text(if synchronized {
-                        "По строкам · приблизительно"
-                    } else {
-                        "Без таймкодов"
-                    });
-                    if !synchronized {
-                        hint.hide();
-                    }
-                    if upgrade_only {
-                        // Word cues arrived for the same lines. Keep the
-                        // scroll position, focus and row widgets intact; only
-                        // the active line's timing needs to change.
-                        for (index, line) in rendered_lines.iter().enumerate() {
-                            let Some(row) = list_update.row_at_index(index as i32) else {
-                                continue;
-                            };
-                            row.set_tooltip_text(line.time.map(|_| SEEK_HINT));
-                            let Some(text) = row
-                                .child()
-                                .and_then(|child| child.downcast::<gtk::Label>().ok())
-                            else {
-                                continue;
-                            };
-                            set_style_class(&text, "lyric-plain", !synchronized);
-                            let clean = lyric_timing::markup(&line.text).0;
-                            if text.text() != clean {
-                                text.set_text(&clean);
-                            }
-                        }
-                        if synchronized != was_synchronized {
-                            last_position = None;
-                            focus_style = None;
-                        }
-                    } else {
-                        last_position = None;
+                            .zip(&parsed_lines)
+                            .all(|(line, parsed)| line.matches_line(parsed))
+                    {
+                        built_rows = 0;
+                        parsed_lines = rendered_lines.iter().map(Lyric::to_lyric_line).collect();
                         focus_style = None;
-                        letter_motion.clear();
+                        rendered_word_highlight = None;
+                        synchronized = timed;
                         for child in list_update.children() {
                             list_update.remove(&child);
                         }
-                        for line in &track.lyrics {
-                            let row = gtk::ListBoxRow::new();
-                            row.style_context().add_class("lyric-row");
-                            let text = gtk::Label::new(Some(&lyric_timing::markup(&line.text).0));
-                            text.set_xalign(0.0);
-                            text.set_line_wrap(true);
-                            text.set_justify(gtk::Justification::Left);
-                            text.set_margin_top(12);
-                            text.set_margin_bottom(12);
-                            text.set_line_wrap_mode(gtk::pango::WrapMode::WordChar);
-                            text.set_halign(gtk::Align::Start);
-                            if line.time.is_some() {
-                                row.set_tooltip_text(Some(SEEK_HINT));
-                            }
-                            text.style_context().add_class("lyric-text");
-                            if !synchronized {
-                                text.style_context().add_class("lyric-plain");
-                            }
-                            row.add(&text);
-                            list_update.add(&row);
+                    }
+                    offset_box.set_visible(synchronized);
+                    if !synchronized {
+                        hint.hide();
+                        instrumental.hide();
+                    }
+                    follow.snap(0.0);
+                    lyrics_adjustment.set_value(0.0);
+                }
+                if built_rows < rendered_lines.len() {
+                    let until = Instant::now() + Duration::from_millis(5);
+                    for line in &rendered_lines[built_rows..] {
+                        let row = gtk::ListBoxRow::new();
+                        row.style_context().add_class("lyric-row");
+                        let text = gtk::Label::new(Some(&line.text));
+                        text.set_xalign(0.0);
+                        text.set_line_wrap(true);
+                        text.set_justify(gtk::Justification::Left);
+                        text.set_margin_top(12);
+                        text.set_margin_bottom(12);
+                        text.set_line_wrap_mode(gtk::pango::WrapMode::WordChar);
+                        text.set_halign(gtk::Align::Start);
+                        if line.time.is_some() {
+                            row.set_tooltip_text(Some(SEEK_HINT));
                         }
-                        list_update.show_all();
-                        follow.snap(0.0);
-                        lyrics_adjustment.set_value(0.0);
+                        text.style_context().add_class("lyric-text");
+                        if !synchronized {
+                            text.style_context().add_class("lyric-plain");
+                        }
+                        row.add(&text);
+                        list_update.add(&row);
+                        row.show_all();
+                        built_rows += 1;
+                        if built_rows.is_multiple_of(32) && Instant::now() >= until {
+                            break;
+                        }
+                    }
+                    if built_rows < rendered_lines.len() {
+                        state.updates.request();
+                        return;
                     }
                 }
+                let is_playing = state
+                    .mpv
+                    .as_ref()
+                    .is_some_and(|p| p.has_track() && !p.paused);
                 if synchronized && !track.lyrics.is_empty() && lyrics_scroll.is_mapped() {
-                    let position = state
+                    let position_secs = state
                         .mpv
                         .as_ref()
                         .map_or(0.0, |player| player.position(state.speed));
+                    let position_ms = (position_secs.max(0.0) * 1000.0 + 1e-7) as u64;
+                    let current_user_offset = offset_state_update.get();
+                    let total_offset =
+                        i128::from(track.lyrics_offset_ms) + i128::from(current_user_offset);
                     snap_follow |= explicit_seek.replace(false)
-                        || last_position.is_some_and(|last| (last - position).abs() > 0.75);
-                    if last_position != Some(position) {
-                        last_position = Some(position);
-                        let end =
-                            lyric_times.partition_point(|(time, _)| *time <= position + 0.020);
-                        active = end.checked_sub(1).map(|i| lyric_times[i].1);
+                        || last_position_ms.is_some_and(|last| last.abs_diff(position_ms) > 750);
+                    if last_position_ms != Some(position_ms) || last_total_offset != total_offset {
+                        last_position_ms = Some(position_ms);
+                        last_total_offset = total_offset;
+                        active = lyrics_parser::active_line_index(
+                            &parsed_lines,
+                            position_ms,
+                            track.lyrics_offset_ms,
+                            current_user_offset,
+                        );
                     }
+                    // Schedule the next actual onset. Ordinary progress still updates at 65 ms.
+                    if let Some(player) = state.mpv.as_ref().filter(|_| is_playing) {
+                        let next_line = parsed_lines
+                            .get(active.map_or(0, |i| i + 1))
+                            .map(|l| l.start_ms);
+                        let next_word = active.and_then(|i| {
+                            let words = &parsed_lines[i].words;
+                            let effective = i128::from(position_ms) + total_offset;
+                            words
+                                .get(words.partition_point(|w| i128::from(w.start_ms) <= effective))
+                                .map(|w| w.start_ms)
+                        });
+                        if let Some(next) = next_word.or(next_line) {
+                            let target = lyrics_parser::seek_target_secs(
+                                next,
+                                track.lyrics_offset_ms,
+                                current_user_offset,
+                            );
+                            if let Some(delay) = player.delay_until(target) {
+                                updates_for_timer.schedule(delay);
+                            }
+                        }
+                    }
+                    let show_instrumental = is_playing
+                        && lyrics_parser::instrumental_pause_gap_ms(
+                            &parsed_lines,
+                            active,
+                            position_ms,
+                            track.lyrics_offset_ms,
+                            current_user_offset,
+                        )
+                        .is_some();
+                    instrumental.set_visible(show_instrumental);
+
                     let browsing = Instant::now() < browsing_until.get()
                         || scrollbar_drag.get()
                         || lyrics_scroll.has_grab();
                     resume.set_visible(browsing);
                     if focus_style != Some((active, browsing)) {
+                        if let Some((prev_idx, _)) = rendered_word_highlight.take() {
+                            restore_plain_lyric_row(&list_update, rendered_lines, prev_idx);
+                        }
                         update_lyric_focus(
                             &list_update,
                             focus_style,
@@ -1095,49 +1337,21 @@ fn build_lyrics_view(model: &Rc<RefCell<Model>>, views: &gtk::Stack) -> gtk::Wid
                         );
                         focus_style = Some((active, browsing));
                     }
-                    let highlighted = active.and_then(|index| {
-                        if browsing || !animations_enabled() {
-                            return None;
-                        }
-                        let line = &rendered_lines[index];
-                        let start = line.time?;
-                        let end = lyric_times
-                            .iter()
-                            .find(|(time, _)| *time > start)
-                            .map_or_else(
-                                || {
-                                    state
-                                        .mpv
-                                        .as_ref()
-                                        .filter(|mpv| {
-                                            mpv.duration.is_finite() && mpv.duration > start
-                                        })
-                                        .map_or(track.duration, |mpv| mpv.duration)
-                                },
-                                |(time, _)| *time,
-                            );
-                        Some((index, start, end))
-                    });
-                    if let Some((index, start, end)) = highlighted {
-                        if let Some(label) = lyric_label(&list_update, index) {
-                            letter_motion.update_timed(
-                                &label,
-                                &rendered_lines[index].text,
-                                start,
-                                end,
-                                lyric_rate,
-                            );
-                            let mode = if letter_motion.is_exact() {
-                                "Пословная синхронизация"
-                            } else {
-                                "По строкам · приблизительно"
-                            };
-                            if sync_mode.text() != mode {
-                                sync_mode.set_text(mode);
+                    if let Some(active_idx) = active {
+                        if let Some(line) = parsed_lines.get(active_idx) {
+                            if !line.words.is_empty() {
+                                let word_idx = lyrics_parser::active_word_index(
+                                    line,
+                                    position_ms,
+                                    track.lyrics_offset_ms,
+                                    current_user_offset,
+                                );
+                                if rendered_word_highlight != Some((active_idx, word_idx)) {
+                                    apply_word_highlight(&list_update, active_idx, line, word_idx);
+                                    rendered_word_highlight = Some((active_idx, word_idx));
+                                }
                             }
                         }
-                    } else {
-                        letter_motion.clear();
                     }
                     let height = lyrics_adjustment.page_size();
                     let reading_line = height * 0.32;
@@ -1180,14 +1394,14 @@ fn build_lyrics_view(model: &Rc<RefCell<Model>>, views: &gtk::Stack) -> gtk::Wid
                             follow.snap(goal);
                             lyrics_adjustment.set_value(goal);
                         } else if (goal - lyrics_adjustment.value()).abs() > 0.5 {
-                            follow.animate_smooth(&lyrics_scroll, goal, 420, |scroll, value| {
+                            follow.animate(&lyrics_scroll, goal, 200, |scroll, value| {
                                 scroll.vadjustment().set_value(value);
                             });
                         }
                     }
                 } else {
-                    letter_motion.clear();
                     resume.hide();
+                    instrumental.hide();
                     for spacer in [&spacer_top, &spacer_bottom] {
                         if spacer.height_request() != 0 {
                             spacer.set_size_request(-1, 0);
@@ -1197,10 +1411,12 @@ fn build_lyrics_view(model: &Rc<RefCell<Model>>, views: &gtk::Stack) -> gtk::Wid
             }
         } else {
             if rendered_track.take().is_some() {
-                letter_motion.clear();
+                displayed_path.take();
                 rendered_status = None;
                 resume.hide();
                 find.hide();
+                offset_box.hide();
+                instrumental.hide();
                 title_update.set_text("Текст песни");
                 artist_update.set_text("Выбери трек");
                 rendered_labels = None;
@@ -1219,15 +1435,50 @@ fn build_lyrics_view(model: &Rc<RefCell<Model>>, views: &gtk::Stack) -> gtk::Wid
     overlay.upcast()
 }
 
-fn same_lyric_shape(previous: &[Lyric], next: &[Lyric]) -> bool {
-    previous.len() == next.len()
-        && previous.iter().zip(next).all(|(old, new)| {
-            lyric_timing::markup(&old.text).0 == lyric_timing::markup(&new.text).0
-        })
+fn format_offset_secs(offset_ms: i64) -> String {
+    let secs = offset_ms as f64 / 1000.0;
+    if offset_ms > 0 {
+        format!("+{secs:.1}s")
+    } else if offset_ms < 0 {
+        format!("{secs:.1}s")
+    } else {
+        "0.0s".to_string()
+    }
 }
 
-fn lyric_label(list: &gtk::ListBox, index: usize) -> Option<gtk::Label> {
-    list.row_at_index(index as i32)?.child()?.downcast().ok()
+fn restore_plain_lyric_row(list: &gtk::ListBox, lines: &[Lyric], index: usize) {
+    if let (Some(row), Some(line)) = (list.row_at_index(index as i32), lines.get(index)) {
+        if let Some(label) = row.child().and_then(|c| c.downcast::<gtk::Label>().ok()) {
+            label.set_text(&line.text);
+        }
+    }
+}
+
+fn apply_word_highlight(
+    list: &gtk::ListBox,
+    row_index: usize,
+    line: &lyrics_parser::LyricLine,
+    active_word: Option<usize>,
+) {
+    let Some(row) = list.row_at_index(row_index as i32) else {
+        return;
+    };
+    let Some(label) = row.child().and_then(|c| c.downcast::<gtk::Label>().ok()) else {
+        return;
+    };
+    let mut markup = String::new();
+    for (idx, word) in line.words.iter().enumerate() {
+        let escaped = glib::markup_escape_text(&word.text);
+        let sung = active_word.is_some_and(|active| idx <= active);
+        if sung {
+            markup.push_str("<span alpha=\"100%\">");
+        } else {
+            markup.push_str("<span alpha=\"48%\">");
+        }
+        markup.push_str(&escaped);
+        markup.push_str("</span>");
+    }
+    label.set_markup(&markup);
 }
 
 fn update_lyric_focus(
@@ -1282,120 +1533,67 @@ fn sync_stack_motion(widget: &gtk::Widget) {
     }
 }
 
+#[derive(Clone)]
 struct QueueRow {
     row: gtk::ListBoxRow,
     path: Rc<RefCell<PathBuf>>,
+    number: gtk::Label,
     cover: gtk::Image,
     cover_stack: gtk::Stack,
-    play: gtk::Button,
     rendered_cover: RefCell<Option<PathBuf>>,
     title: gtk::Label,
     artist: gtk::Label,
-    album: gtk::Label,
-    status: gtk::Label,
     duration: gtk::Label,
 }
 
-const QUEUE_OVERSCAN: usize = 4;
+const QUEUE_PAGE_SIZE: usize = 120;
 
 fn make_queue_row(
+    position: usize,
     model: &Rc<RefCell<Model>>,
     menu: &gtk::Menu,
     menu_target: &Rc<RefCell<PathBuf>>,
 ) -> QueueRow {
     let row = gtk::ListBoxRow::new();
     row.style_context().add_class("queue-row");
+    row.set_no_show_all(true);
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    line.set_margin_top(6);
+    line.set_margin_bottom(6);
+    line.set_margin_start(12);
+    line.set_margin_end(12);
+    let number = gtk::Label::new(Some(&(position + 1).to_string()));
+    number.style_context().add_class("queue-index");
+    line.pack_start(&number, false, false, 0);
     let cover_stack = gtk::Stack::new();
     cover_stack.style_context().add_class("queue-cover");
-    cover_stack.add_named(
-        &cover_placeholder(artwork::QUEUE_THUMB_PIXELS, 16),
-        "placeholder",
-    );
+    cover_stack.add_named(&cover_placeholder(44, 20), "placeholder");
     let cover = gtk::Image::new();
-    cover.set_size_request(artwork::QUEUE_THUMB_PIXELS, artwork::QUEUE_THUMB_PIXELS);
+    cover.set_size_request(44, 44);
     cover_stack.add_named(&cover, "image");
     cover_stack.set_visible_child_name("placeholder");
-    let titles = gtk::Box::new(gtk::Orientation::Vertical, 3);
-    titles.style_context().add_class("queue-track-copy");
+    let titles = gtk::Box::new(gtk::Orientation::Vertical, 2);
     titles.set_valign(gtk::Align::Center);
     let title = gtk::Label::new(None);
     title.set_xalign(0.0);
-    title.set_single_line_mode(true);
     title.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    title.set_max_width_chars(1);
+    title.set_max_width_chars(48);
     title.style_context().add_class("queue-title");
     let artist = gtk::Label::new(None);
     artist.set_xalign(0.0);
-    artist.set_single_line_mode(true);
     artist.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    artist.set_max_width_chars(1);
+    artist.set_max_width_chars(48);
     artist.style_context().add_class("queue-artist");
-    let title_line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    let status = gtk::Label::new(None);
-    status.style_context().add_class("queue-state");
-    status.set_no_show_all(true);
-    title_line.pack_start(&title, true, true, 0);
-    title_line.pack_end(&status, false, false, 0);
-    titles.pack_start(&title_line, false, false, 0);
+    titles.pack_start(&title, false, false, 0);
     titles.pack_start(&artist, false, false, 0);
-    let album = gtk::Label::new(None);
-    album.set_xalign(0.0);
-    album.set_single_line_mode(true);
-    album.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    album.set_width_chars(1);
-    album.set_max_width_chars(1);
-    album.set_width_request(184);
-    album.set_no_show_all(true);
-    album.style_context().add_class("queue-album");
     let duration = gtk::Label::new(None);
     duration.style_context().add_class("queue-duration");
-    duration.set_xalign(1.0);
-    let artwork = gtk::Overlay::new();
-    artwork.add(&cover_stack);
-    let play = icon_button(
-        "media-playback-start-symbolic",
-        "Воспроизвести трек",
-        "queue-play",
-    );
-    let path = Rc::new(RefCell::new(PathBuf::new()));
-    play.connect_clicked({
-        let model = model.clone();
-        let path = path.clone();
-        move |_| {
-            let (index, current) = {
-                let state = model.borrow();
-                let index = state
-                    .tracks
-                    .iter()
-                    .position(|track| track.path == *path.borrow());
-                (
-                    index,
-                    state
-                        .current
-                        .filter(|_| state.mpv.as_ref().is_some_and(Mpv::has_track)),
-                )
-            };
-            if let Some(index) = index {
-                if current == Some(index) {
-                    let mut state = model.borrow_mut();
-                    if let Some(player) = state.mpv.as_mut() {
-                        let _ = player.command(json!(["cycle", "pause"]));
-                    }
-                } else {
-                    play_index(&model, index);
-                }
-            }
-        }
-    });
-    artwork.add_overlay(&play);
-    line.pack_start(&artwork, false, false, 0);
+    line.pack_start(&cover_stack, false, false, 0);
     line.pack_start(&titles, true, true, 0);
-    line.pack_start(&album, false, false, 0);
     line.pack_start(&duration, false, false, 0);
+    let path = Rc::new(RefCell::new(PathBuf::new()));
     let actions = icon_button("view-more-symbolic", "Действия с треком", "queue-menu");
     actions.set_focus_on_click(true);
-    actions.set_valign(gtk::Align::Center);
     let context_menu = menu.downgrade();
     let context_target = menu_target.clone();
     let context_path = path.clone();
@@ -1448,14 +1646,6 @@ fn make_queue_row(
         &targets,
         gtk::gdk::DragAction::MOVE,
     );
-    // Keep a press on the drag handle out of the list's double-click gesture.
-    handle.connect_button_press_event(|_, event| {
-        if event.button() == 1 {
-            glib::Propagation::Stop
-        } else {
-            glib::Propagation::Proceed
-        }
-    });
     let drag_snapshot = Rc::new(RefCell::new(PathBuf::new()));
     let drag_start = drag_snapshot.clone();
     let source = path.clone();
@@ -1480,24 +1670,22 @@ fn make_queue_row(
         context.drag_finish(moved, false, time);
     });
 
-    row.show_all();
+    line.show_all();
     QueueRow {
         row,
         path,
+        number,
         cover,
         cover_stack,
-        play,
         rendered_cover: RefCell::new(None),
         title,
         artist,
-        album,
-        status,
         duration,
     }
 }
 
 impl QueueRow {
-    fn update(&self, track: &Track, index: usize, current: bool, next: bool) {
+    fn update(&mut self, track: &Track, index: usize, current: bool, next: bool) {
         if *self.path.borrow() != track.path {
             self.path.replace(track.path.clone());
             if self.rendered_cover.borrow().as_ref() != track.cover_path.as_ref() {
@@ -1506,14 +1694,13 @@ impl QueueRow {
         }
         set_style_class(&self.row, "queued-next", next);
         self.highlight(index, current);
-        let subtitle = &track.artist;
-        if self.album.text() != track.album {
-            self.album.set_text(&track.album);
-            self.album.set_tooltip_text(Some(&track.album));
-        }
-        let description = format!("{} — {} · {}", track.title, track.artist, track.album);
-        if let Some(accessible) = self.row.accessible() {
-            accessible.set_name(&description);
+        let mut subtitle = if track.album.is_empty() {
+            track.artist.clone()
+        } else {
+            format!("{}  ·  {}", track.artist, track.album)
+        };
+        if next {
+            subtitle.push_str("  ·  Следующий");
         }
         let duration = if track.duration > 0.0 {
             format_time(track.duration)
@@ -1524,28 +1711,36 @@ impl QueueRow {
             self.title.set_text(&track.title);
             self.title.set_tooltip_text(Some(&track.title));
         }
-        if self.artist.text().as_str() != subtitle {
-            self.artist.set_text(subtitle);
-            self.artist.set_tooltip_text(Some(subtitle));
+        if self.artist.text() != subtitle {
+            self.artist.set_text(&subtitle);
+            self.artist.set_tooltip_text(Some(&subtitle));
         }
         if self.duration.text() != duration {
             self.duration.set_text(&duration);
         }
+        self.row.show();
     }
 
-    fn highlight(&self, _index: usize, current: bool) {
-        self.row.set_tooltip_text(current.then_some("Текущий трек"));
-        let status = if current {
-            "Сейчас"
-        } else if self.row.style_context().has_class("queued-next") {
-            "Далее"
+    fn highlight(&self, index: usize, current: bool) {
+        let number = if current {
+            "♪".into()
         } else {
-            ""
+            (index + 1).to_string()
         };
-        if self.status.text() != status {
-            self.status.set_text(status);
+        if self.number.text() != number {
+            self.number.set_text(&number);
         }
-        self.status.set_visible(!status.is_empty());
+        let tooltip = if current {
+            Some("Текущий трек")
+        } else {
+            self.row
+                .style_context()
+                .has_class("queued-next")
+                .then_some("Следующий трек")
+        };
+        if self.number.tooltip_text().as_deref() != tooltip {
+            self.number.set_tooltip_text(tooltip);
+        }
         set_style_class(&self.row, "playing", current);
     }
 
@@ -1622,6 +1817,8 @@ fn edit_queue(model: &Rc<RefCell<Model>>, path: &Path, action: QueueEdit<'_>) ->
                 state.queue_metadata_changed.insert(index);
             }
             drop(state);
+            preload_next_track(model);
+            sync_mpris(model);
             save_session(model);
             return true;
         }
@@ -1640,10 +1837,8 @@ fn edit_queue(model: &Rc<RefCell<Model>>, path: &Path, action: QueueEdit<'_>) ->
         QueueEdit::Remove => index,
     };
     if matches!(action, QueueEdit::Remove) {
+        state.forget_track(path);
         state.tracks.remove(index);
-        forget_cover_lookup(&mut state, path);
-        forget_lyrics_lookup(&mut state, path);
-        state.metadata_ready.remove(path);
         state.shuffle_order.remove(path);
         if state.play_next.as_deref() == Some(path) {
             state.play_next = None;
@@ -1666,11 +1861,15 @@ fn edit_queue(model: &Rc<RefCell<Model>>, path: &Path, action: QueueEdit<'_>) ->
     .filter(|_| !state.tracks.is_empty());
     state.library_revision += 1;
     state.failed_tracks.clear();
+    state.reindex_pending();
     drop(state);
     if let Some(index) = continue_at {
         play_index(model, index);
     } else if removed_current {
         stop_playback(model);
+    } else {
+        preload_next_track(model);
+        sync_mpris(model);
     }
     save_session(model);
     true
@@ -1679,26 +1878,26 @@ fn edit_queue(model: &Rc<RefCell<Model>>, path: &Path, action: QueueEdit<'_>) ->
 fn clear_queue(model: &Rc<RefCell<Model>>) {
     stop_playback(model);
     let mut state = model.borrow_mut();
-    state.import_generation = state.import_generation.wrapping_add(1);
-    state.status = None;
-    state.tracks.clear();
-    for job in state.lyrics_jobs.values() {
-        job.cancel.store(true, Ordering::Relaxed);
-    }
-    state.lyrics_jobs.clear();
+    state.import_epoch += 1;
+    state.imports_pending = 0;
+    state.pending_play = None;
+    state.manual_pending.clear();
+    state.metadata_pending.clear();
+    state.metadata_ready.clear();
     state.lyrics_pending.clear();
     state.lyrics_results.clear();
-    state.metadata_ready.clear();
+    state.cover_pending.clear();
     state.cover_attempted.clear();
-    for lookup in state.cover_pending.values_mut() {
-        *lookup = CoverLookup::Removed;
-    }
+    state.queue_metadata_changed.clear();
+    state.tracks.clear();
     state.current = None;
     state.play_next = None;
+    state.gapless_next = None;
     state.shuffle_order = ShuffleOrder::default();
     state.failed_tracks.clear();
     state.library_revision += 1;
     drop(state);
+    sync_mpris(model);
     save_session(model);
 }
 
@@ -1736,21 +1935,15 @@ fn build_queue_page(model: &Rc<RefCell<Model>>) -> (gtk::Widget, gtk::SearchEntr
     track_menu::add_details(&row_menu, model, &menu_target);
     row_menu.show_all();
 
-    let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    page.style_context().add_class("queue-page");
+    let page = gtk::Box::new(gtk::Orientation::Vertical, 12);
     let summary = gtk::Label::new(None);
     summary.set_xalign(0.0);
     summary.style_context().add_class("queue-summary");
     let header = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-    header.style_context().add_class("queue-header");
     let heading = gtk::Label::new(Some("Очередь"));
-    heading.style_context().add_class("queue-heading");
-    heading.set_xalign(0.0);
-    let heading_copy = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    heading_copy.style_context().add_class("queue-heading-copy");
-    heading_copy.pack_start(&heading, false, false, 0);
-    heading_copy.pack_start(&summary, false, false, 0);
-    header.pack_start(&heading_copy, true, true, 0);
+    heading.style_context().add_class("heading");
+    header.pack_start(&heading, false, false, 0);
+    header.pack_end(&summary, false, false, 0);
     page.pack_start(&header, false, false, 0);
     let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     toolbar.style_context().add_class("queue-toolbar");
@@ -1759,7 +1952,6 @@ fn build_queue_page(model: &Rc<RefCell<Model>>) -> (gtk::Widget, gtk::SearchEntr
     describe_control(&search, "Поиск по названию, исполнителю и альбому");
     search.connect_stop_search(|entry| entry.set_text(""));
     search.style_context().add_class("search");
-    search.set_width_chars(1);
     toolbar.pack_start(&search, true, true, 0);
     let menu = gtk::Menu::new();
     let start = gtk::MenuItem::with_label("Воспроизвести с начала");
@@ -1788,39 +1980,20 @@ fn build_queue_page(model: &Rc<RefCell<Model>>) -> (gtk::Widget, gtk::SearchEntr
     menu.append(&clear_all);
     let queue_actions = menu_button(&menu, "Действия с очередью");
     queue_actions.style_context().add_class("queue-add");
-    let add = gtk::Button::with_label("Добавить");
-    add.set_image(Some(&symbolize("list-add-symbolic", 18)));
-    add.set_always_show_image(true);
-    add.set_valign(gtk::Align::Center);
-    add.style_context().add_class("queue-add");
-    describe_control(&add, "Добавить музыку в очередь");
-    queue_actions.set_valign(gtk::Align::Center);
+    let add = icon_button(
+        "list-add-symbolic",
+        "Добавить музыку в очередь",
+        "queue-add",
+    );
     let model_add = model.clone();
     add.connect_clicked(move |_| {
         if let Some(paths) = choose_files(false) {
             append_paths(&model_add, paths);
         }
     });
-    header.pack_end(&queue_actions, false, false, 0);
-    header.pack_end(&add, false, false, 0);
+    toolbar.pack_start(&add, false, false, 0);
+    toolbar.pack_start(&queue_actions, false, false, 0);
     page.pack_start(&toolbar, false, false, 0);
-    let columns = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-    columns.style_context().add_class("queue-columns");
-    let track_heading = gtk::Label::new(Some("Трек"));
-    track_heading.set_xalign(0.0);
-    columns.pack_start(&track_heading, true, true, 0);
-    let album_heading = gtk::Label::new(Some("Альбом"));
-    album_heading.set_xalign(0.0);
-    album_heading.set_width_request(184);
-    album_heading.set_no_show_all(true);
-    columns.pack_start(&album_heading, false, false, 0);
-    let duration_heading = symbolize("preferences-system-time-symbolic", 14);
-    duration_heading.set_tooltip_text(Some("Длительность"));
-    duration_heading
-        .style_context()
-        .add_class("queue-duration-heading");
-    columns.pack_start(&duration_heading, false, false, 0);
-    page.pack_start(&columns, false, false, 0);
     let body = gtk::Stack::new();
     body.set_transition_type(gtk::StackTransitionType::Crossfade);
     body.set_transition_duration(200);
@@ -1836,13 +2009,6 @@ fn build_queue_page(model: &Rc<RefCell<Model>>) -> (gtk::Widget, gtk::SearchEntr
     let empty_note = gtk::Label::new(Some("Добавь файлы или папку с музыкой"));
     empty_note.style_context().add_class("secondary");
     empty_box.pack_start(&empty_note, false, false, 0);
-    let empty_add = gtk::Button::with_label("Выбрать музыку");
-    empty_add.style_context().add_class("queue-empty-action");
-    empty_add.connect_clicked({
-        let add = add.clone();
-        move |_| add.emit_clicked()
-    });
-    empty_box.pack_start(&empty_add, false, false, 8);
     let empty_panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
     empty_panel.style_context().add_class("queue-panel");
     empty_panel.pack_start(&empty_box, true, true, 0);
@@ -1881,24 +2047,87 @@ fn build_queue_page(model: &Rc<RefCell<Model>>) -> (gtk::Widget, gtk::SearchEntr
     list.set_selection_mode(gtk::SelectionMode::Single);
     list.set_activate_on_single_click(false);
     list.style_context().add_class("queue-list");
-    let layout = gtk::Layout::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
-    layout.put(&list, 4, 0);
-    scroll.add(&layout);
-    // ListBox focus uses local row coordinates. The layout adjustment spans the full queue.
-    list.set_adjustment(gtk::Adjustment::NONE);
-    body.add_named(&scroll, "list");
+    scroll.add(&list);
+    let table = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    table.style_context().add_class("queue-table");
+    let columns = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    columns.style_context().add_class("queue-columns");
+    let number = gtk::Label::new(Some("#"));
+    number.style_context().add_class("queue-index");
+    let name = gtk::Label::new(Some("Трек"));
+    name.set_xalign(0.0);
+    name.set_margin_start(56);
+    let duration = gtk::Label::new(Some("Время"));
+    duration.style_context().add_class("queue-duration");
+    duration.set_margin_end(96);
+    columns.pack_start(&number, false, false, 0);
+    columns.pack_start(&name, true, true, 0);
+    columns.pack_start(&duration, false, false, 0);
+    table.pack_start(&columns, false, false, 0);
+    table.pack_start(&scroll, true, true, 0);
+    body.add_named(&table, "list");
     body.set_visible_child_name("empty");
     page.pack_start(&body, true, true, 0);
 
+    let footer = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    footer.style_context().add_class("queue-pagination");
+    footer.set_halign(gtk::Align::End);
+    let previous = icon_button("go-previous-symbolic", "Предыдущая страница", "page-arrow");
+    let next = icon_button("go-next-symbolic", "Следующая страница", "page-arrow");
+    let page_number = gtk::Entry::new();
+    page_number.set_width_chars(4);
+    page_number.set_max_width_chars(5);
+    page_number.set_alignment(0.5);
+    page_number.set_input_purpose(gtk::InputPurpose::Digits);
+    page_number.set_text("1");
+    describe_control(&page_number, "Страница очереди");
+    let page_count = gtk::Label::new(None);
+    page_count.style_context().add_class("queue-page-count");
+    footer.pack_start(&previous, false, false, 0);
+    footer.pack_start(&page_number, false, false, 0);
+    footer.pack_start(&page_count, false, false, 4);
+    footer.pack_start(&next, false, false, 0);
     let updates = model.borrow().updates.clone();
-    let jump_button = gtk::Button::with_label("К текущему треку");
-    jump_button.style_context().add_class("queue-jump");
-    toolbar.pack_end(&jump_button, false, false, 0);
+    let requested_page = Rc::new(Cell::new(1_usize));
+    let last_page = Rc::new(Cell::new(1_usize));
+    previous.connect_clicked({
+        let requested = requested_page.clone();
+        let updates = updates.clone();
+        move |_| {
+            requested.set(requested.get().saturating_sub(1).max(1));
+            updates.request();
+        }
+    });
+    next.connect_clicked({
+        let requested = requested_page.clone();
+        let last_page = last_page.clone();
+        let updates = updates.clone();
+        move |_| {
+            requested.set((requested.get() + 1).min(last_page.get()));
+            updates.request();
+        }
+    });
+    page_number.connect_activate({
+        let requested = requested_page.clone();
+        let last_page = last_page.clone();
+        let updates = updates.clone();
+        move |entry| {
+            if let Ok(value) = entry.text().trim().parse::<usize>() {
+                requested.set(value.clamp(1, last_page.get()));
+            }
+            entry.set_text(&requested.get().to_string());
+            updates.request();
+        }
+    });
+    footer.show_all();
+    footer.set_no_show_all(true);
+    footer.hide();
+    page.pack_start(&footer, false, false, 0);
+
     let jump = gtk::MenuItem::with_label("Показать текущий трек");
     menu.prepend(&jump);
     jump.show();
     let jump_requested = Rc::new(Cell::new(false));
-    let jump_layout_pending = Rc::new(Cell::new(false));
     let request = jump_requested.clone();
     let jump_search = search.clone();
     jump.connect_activate({
@@ -1910,74 +2139,14 @@ fn build_queue_page(model: &Rc<RefCell<Model>>) -> (gtk::Widget, gtk::SearchEntr
         }
     });
 
-    jump_button.connect_clicked({
-        let jump = jump.clone();
-        move |_| {
-            jump.activate();
-        }
-    });
-    updates.listen(&jump_button, {
-        let model = Rc::downgrade(model);
-        let button = jump_button.downgrade();
-        move || {
-            if let (Some(model), Some(button)) = (model.upgrade(), button.upgrade()) {
-                button.set_sensitive(model.borrow().current.is_some());
-            }
-        }
-    });
-
-    let rows = Rc::new(RefCell::new(
-        std::collections::BTreeMap::<usize, QueueRow>::new(),
-    ));
-    let navigation = Rc::new(Cell::new(None));
-    let match_count = Rc::new(Cell::new(0_usize));
-    list.connect_key_press_event({
-        let navigation = navigation.clone();
-        let match_count = match_count.clone();
-        let rows = rows.clone();
-        let adjustment = scroll.vadjustment();
-        let updates = updates.clone();
-        move |list, event| {
-            use gtk::gdk::keys::constants as key;
-            if event.state().intersects(
-                gtk::gdk::ModifierType::SHIFT_MASK
-                    | gtk::gdk::ModifierType::CONTROL_MASK
-                    | gtk::gdk::ModifierType::MOD1_MASK,
-            ) {
-                return glib::Propagation::Proceed;
-            }
-            let rows = rows.borrow();
-            let Some((&first, item)) = rows.first_key_value() else {
-                return glib::Propagation::Proceed;
-            };
-            let height = f64::from(item.row.allocated_height().max(1));
-            let page = (adjustment.page_size() / height).floor().max(1.0) as usize;
-            let slot = navigation
-                .get()
-                .or_else(|| list.selected_row().map(|row| first + row.index() as usize))
-                .unwrap_or_else(|| (adjustment.value() / height) as usize);
-            let target = match event.keyval() {
-                key::Up | key::KP_Up => slot.saturating_sub(1),
-                key::Down | key::KP_Down => slot + 1,
-                key::Page_Up | key::KP_Page_Up => slot.saturating_sub(page),
-                key::Page_Down | key::KP_Page_Down => slot + page,
-                key::Home | key::KP_Home => 0,
-                key::End | key::KP_End => match_count.get().saturating_sub(1),
-                _ => return glib::Propagation::Proceed,
-            };
-            navigation.set(Some(target.min(match_count.get().saturating_sub(1))));
-            updates.request_layout();
-            glib::Propagation::Stop
-        }
-    });
+    let rows: Rc<RefCell<Vec<QueueRow>>> = Rc::new(RefCell::new(Vec::new()));
 
     let model_play = model.clone();
     let rows_play = rows.clone();
     list.connect_row_activated(move |_, row| {
-        let rows = rows_play.borrow();
-        let index = rows
-            .first_key_value()
-            .and_then(|(&first, _)| rows.get(&(first + row.index() as usize)))
+        let index = rows_play
+            .borrow()
+            .get(row.index() as usize)
             .and_then(|item| {
                 let path = item.path.borrow();
                 model_play
@@ -2003,28 +2172,11 @@ fn build_queue_page(model: &Rc<RefCell<Model>>) -> (gtk::Widget, gtk::SearchEntr
     let adjustment = scroll.vadjustment();
     adjustment.connect_value_changed({
         let updates = updates.clone();
-        move |_| updates.request_layout()
+        move |_| updates.request()
     });
     adjustment.connect_changed({
         let updates = updates.clone();
-        move |_| updates.request_layout()
-    });
-
-    layout.connect_size_allocate({
-        let list = list.downgrade();
-        let updates = updates.clone();
-        let pending = jump_layout_pending.clone();
-        move |_, bounds| {
-            if pending.replace(false) {
-                updates.request_layout();
-            }
-            if list
-                .upgrade()
-                .is_some_and(|list| list.width_request() != (bounds.width() - 12).max(1))
-            {
-                updates.request_layout();
-            }
-        }
+        move |_| updates.request()
     });
 
     let model_update = model.clone();
@@ -2034,8 +2186,12 @@ fn build_queue_page(model: &Rc<RefCell<Model>>) -> (gtk::Widget, gtk::SearchEntr
     let mut rendered_query = String::new();
     let mut search_keys = Vec::new();
     let mut matches = Vec::new();
-    let mut row_height = 44;
-    let mut rendered_top = usize::MAX;
+    let mut page_indices = Vec::new();
+    let mut render_index = 0;
+    let mut rendered_current = None;
+    let mut selected_page = usize::MAX;
+    let mut jump_to = None;
+    let mut visible_covers = Vec::new();
     updates.listen(&page, move || {
         if !page_update.upgrade().is_some_and(|page| page.is_mapped()) {
             return;
@@ -2073,6 +2229,112 @@ fn build_queue_page(model: &Rc<RefCell<Model>>) -> (gtk::Widget, gtk::SearchEntr
             rendered_query.clone_from(&query);
         }
 
+        let pages = matches.len().div_ceil(QUEUE_PAGE_SIZE).max(1);
+        if last_page.replace(pages) != pages {
+            page_count.set_text(&format!("/ {pages}"));
+        }
+        if query_changed {
+            requested_page.set(1);
+        }
+        if jump_requested.get() && query.is_empty() {
+            jump_requested.set(false);
+            jump_to = state.current;
+            if let Some(index) = state.current {
+                requested_page.set(index / QUEUE_PAGE_SIZE + 1);
+            }
+        }
+        let current_page = requested_page.get().min(pages);
+        requested_page.set(current_page);
+        let page_index = current_page - 1;
+        if footer.is_visible() != (pages > 1) {
+            footer.set_visible(pages > 1);
+        }
+        previous.set_sensitive(page_index > 0);
+        next.set_sensitive(page_index + 1 < pages);
+        jump.set_sensitive(state.current.is_some());
+        let start_index = page_index * QUEUE_PAGE_SIZE;
+        let indices = &matches[start_index..(start_index + QUEUE_PAGE_SIZE).min(matches.len())];
+        let new_page = selected_page != page_index || query_changed;
+        if new_page {
+            selected_page = page_index;
+            page_number.set_text(&current_page.to_string());
+            if !query.is_empty() {
+                jump_to = None;
+            }
+            row_menu.popdown();
+            list.unselect_all();
+            scroll.vadjustment().set_value(0.0);
+        }
+        if order_changed || page_indices != indices || new_page {
+            page_indices.clear();
+            page_indices.extend_from_slice(indices);
+            render_index = 0;
+        }
+        let mut rows = rows_update.borrow_mut();
+        while rows.len() > page_indices.len() {
+            if let Some(item) = rows.pop() {
+                list.remove(&item.row);
+            }
+        }
+        let deadline = Instant::now() + Duration::from_millis(6);
+        while render_index < page_indices.len() && Instant::now() < deadline {
+            let index = page_indices[render_index];
+            if render_index == rows.len() {
+                let item = make_queue_row(index, &model_update, &row_menu, &menu_target);
+                list.add(&item.row);
+                rows.push(item);
+            }
+            let track = &state.tracks[index];
+            rows[render_index].update(
+                track,
+                index,
+                state.current == Some(index),
+                state.play_next.as_ref() == Some(&track.path),
+            );
+            render_index += 1;
+        }
+        for index in changed.iter().copied() {
+            if let Ok(slot) = page_indices.binary_search(&index) {
+                if slot < render_index {
+                    let track = &state.tracks[index];
+                    rows[slot].update(
+                        track,
+                        index,
+                        state.current == Some(index),
+                        state.play_next.as_ref() == Some(&track.path),
+                    );
+                }
+            }
+        }
+        if state.current != rendered_current {
+            for index in [rendered_current, state.current].into_iter().flatten() {
+                if let Ok(slot) = page_indices.binary_search(&index) {
+                    if slot < render_index {
+                        rows[slot].highlight(index, state.current == Some(index));
+                    }
+                }
+            }
+            rendered_current = state.current;
+        }
+        let complete = render_index == page_indices.len();
+        if let Some(index) = jump_to {
+            if let Ok(slot) = page_indices.binary_search(&index) {
+                if let Some(item) = rows
+                    .get(slot)
+                    .filter(|item| item.row.allocated_height() > 1 && slot < render_index)
+                {
+                    let bounds = item.row.allocation();
+                    let adjustment = scroll.vadjustment();
+                    adjustment.set_value(f64::from(bounds.y()) - adjustment.page_size() / 2.0);
+                    list.select_row(Some(&item.row));
+                    item.row.grab_focus();
+                    jump_to = None;
+                }
+            } else {
+                jump_to = None;
+            }
+        }
+        drop(rows);
         let visible = if track_count == 0 {
             "empty"
         } else if matches.is_empty() {
@@ -2081,186 +2343,8 @@ fn build_queue_page(model: &Rc<RefCell<Model>>) -> (gtk::Widget, gtk::SearchEntr
             "list"
         };
         if body.visible_child_name().as_deref() != Some(visible) {
-            if jump_requested.get() {
-                jump_layout_pending.set(true);
-            }
             body.set_visible_child_name(visible);
         }
-        jump.set_sensitive(state.current.is_some());
-        match_count.set(matches.len());
-        if query_changed {
-            row_menu.popdown();
-            list.unselect_all();
-            adjustment.set_value(0.0);
-        }
-
-        let wide = layout.allocated_width() >= 820;
-        album_heading.set_visible(wide);
-        if columns.is_visible() != !matches.is_empty() && jump_requested.get() {
-            jump_layout_pending.set(true);
-        }
-        columns.set_visible(!matches.is_empty());
-        let mut rows = rows_update.borrow_mut();
-        // Measure a populated row after GTK applies its inherited font and styles.
-        if let Some(&index) = matches.first().filter(|_| rows.is_empty()) {
-            let item = make_queue_row(&model_update, &row_menu, &menu_target);
-            let track = &state.tracks[index];
-            item.update(
-                track,
-                index,
-                state.current == Some(index),
-                state.play_next.as_ref() == Some(&track.path),
-            );
-            list.add(&item.row);
-            rows.insert(0, item);
-            layout.queue_allocate();
-        }
-        if let Some(item) = rows.values().next() {
-            row_height = item.row.preferred_height().1.max(1);
-        }
-        let stride = f64::from(row_height);
-        let content_height = matches.len() * row_height as usize;
-        if layout.size().1 as usize != content_height {
-            layout.set_size(1, content_height as u32);
-        }
-        let viewport = f64::from(layout.allocated_height().max(1));
-        let mut focus_slot = navigation.take().filter(|&slot| slot < matches.len());
-        let mut top = adjustment.value();
-        if jump_requested.get() && !jump_layout_pending.get() && query.is_empty() {
-            jump_requested.set(false);
-            focus_slot = state.current;
-            if let Some(slot) = focus_slot {
-                top = (slot as f64 + 0.5) * stride - viewport / 2.0;
-            }
-        } else if let Some(slot) = focus_slot {
-            top = top.clamp(
-                (slot + 1) as f64 * stride - viewport.max(stride),
-                slot as f64 * stride,
-            );
-        }
-        top = top.clamp(0.0, (content_height as f64 - viewport).max(0.0));
-        if adjustment.value() != top {
-            adjustment.set_value(top);
-        }
-        let first = ((top / stride) as usize).saturating_sub(QUEUE_OVERSCAN);
-        let end = (((top + viewport) / stride).ceil() as usize + QUEUE_OVERSCAN).min(matches.len());
-        let range = first..end;
-
-        // Keep overlapping rows in place, including their focus and decoded covers.
-        // Recycling the rest bounds widget count even when dragging the scrollbar.
-        let obsolete: Vec<_> = rows
-            .keys()
-            .copied()
-            .filter(|slot| !range.contains(slot))
-            .collect();
-        if !obsolete.is_empty() && row_menu.is_mapped() {
-            row_menu.popdown();
-        }
-        let mut recycled = Vec::new();
-        for slot in obsolete {
-            let item = rows.remove(&slot).unwrap();
-            list.unselect_row(&item.row);
-            list.remove(&item.row);
-            layout.queue_allocate();
-            recycled.push(item);
-        }
-        let width = (layout.allocated_width() - 12).max(1);
-        if list.width_request() != width {
-            layout.queue_allocate();
-            list.set_width_request(width);
-        }
-        let row_y = first * row_height as usize;
-        if rendered_top != row_y {
-            layout.queue_allocate();
-            layout.move_(&list, 4, row_y as i32);
-            rendered_top = row_y;
-        }
-        let available = 4usize.saturating_sub(state.cover_pending.len());
-        let mut jobs = Vec::new();
-        for slot in range {
-            let index = matches[slot];
-            let track = &state.tracks[index];
-            let current = state.current == Some(index);
-            let entry = rows.entry(slot);
-            let needs_binding = matches!(entry, std::collections::btree_map::Entry::Vacant(_));
-            let item = entry.or_insert_with(|| {
-                let item = recycled
-                    .pop()
-                    .unwrap_or_else(|| make_queue_row(&model_update, &row_menu, &menu_target));
-                list.insert(&item.row, (slot - first) as i32);
-                layout.queue_allocate();
-                item
-            });
-            if needs_binding
-                || order_changed
-                || query_changed
-                || changed.contains(&index)
-                || *item.path.borrow() != track.path
-            {
-                item.update(
-                    track,
-                    index,
-                    current,
-                    state.play_next.as_ref() == Some(&track.path),
-                );
-            } else {
-                item.highlight(index, current);
-            }
-            item.album.set_visible(wide);
-            let playing = current
-                && state
-                    .mpv
-                    .as_ref()
-                    .is_some_and(|player| !player.paused && player.has_track());
-            let action = if playing {
-                "Приостановить трек"
-            } else {
-                "Воспроизвести трек"
-            };
-            if item.play.tooltip_text().as_deref() != Some(action) {
-                describe_control(&item.play, action);
-                item.play.set_image(Some(&symbolize(
-                    if playing {
-                        "media-playback-pause-symbolic"
-                    } else {
-                        "media-playback-start-symbolic"
-                    },
-                    18,
-                )));
-            }
-            if !scroll.is_mapped() {
-                continue;
-            }
-            if *item.rendered_cover.borrow() != track.cover_path {
-                if let Some(image) =
-                    artwork::get(track.cover_path.as_deref(), false, &state.updates)
-                {
-                    match image {
-                        Some(image) => {
-                            item.cover.set_from_pixbuf(Some(&image.thumb));
-                            item.cover_stack.set_visible_child_name("image");
-                        }
-                        None => item.clear_cover(),
-                    }
-                    item.rendered_cover.replace(track.cover_path.clone());
-                }
-            }
-            if available > 0
-                && track.cover_path.is_none()
-                && state.metadata_ready.contains(&track.path)
-                && !state.cover_pending.contains_key(&track.path)
-                && !state.cover_attempted.contains(&track.path)
-            {
-                let y = slot as f64 * stride;
-                let distance = (top - y - stride).max(y - top - viewport).max(0.0);
-                jobs.push((distance, &track.path));
-            }
-        }
-        if let Some(item) = focus_slot.and_then(|slot| rows.get(&slot)) {
-            list.select_row(Some(&item.row));
-            item.row.grab_focus();
-        }
-        drop(rows);
         if order_changed || query_changed || !changed.is_empty() {
             let total: f64 = matches
                 .iter()
@@ -2291,15 +2375,86 @@ fn build_queue_page(model: &Rc<RefCell<Model>>) -> (gtk::Widget, gtk::SearchEntr
         if clear_all.is_sensitive() != (track_count > 0) {
             clear_all.set_sensitive(track_count > 0);
         }
-        jobs.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let paths: Vec<_> = jobs
-            .into_iter()
-            .take(available)
-            .map(|(_, path)| path.clone())
-            .collect();
+        if !complete || jump_to.is_some() {
+            state.updates.request();
+        }
         drop(state);
-        for path in paths {
-            start_cover_job(&model_update, path);
+        // Load only visible rows (+ a small buffer), with bounded background work.
+        if scroll.is_mapped() {
+            let state = model_update.borrow();
+            let adjustment = scroll.vadjustment();
+            let top = adjustment.value();
+            let bottom = top + adjustment.page_size();
+            let available = 4usize.saturating_sub(state.cover_pending.len());
+            let mut jobs = Vec::new();
+            let first = list
+                .row_at_y((top - 160.0).max(4.0) as i32)
+                .map_or(0, |row| row.index() as usize);
+            let rows = rows_update.borrow();
+            let mut visible = Vec::new();
+            for (index, (item, &track_index)) in rows
+                .iter()
+                .zip(&page_indices)
+                .enumerate()
+                .take(render_index)
+                .skip(first)
+            {
+                let track = &state.tracks[track_index];
+                let bounds = item.row.allocation();
+                let y = f64::from(bounds.y());
+                let end = y + f64::from(bounds.height());
+                if y > bottom + 160.0 {
+                    break;
+                }
+                if end < top - 160.0 {
+                    continue;
+                }
+                visible.push(index);
+                if *item.rendered_cover.borrow() != track.cover_path {
+                    if let Some(image) =
+                        artwork::get(track.cover_path.as_deref(), false, &state.updates)
+                    {
+                        if let Some(image) = image {
+                            item.cover.set_from_pixbuf(Some(&image.thumb));
+                            item.cover_stack.set_visible_child_name("image");
+                        } else {
+                            item.cover.clear();
+                            item.cover_stack.set_visible_child_name("placeholder");
+                        }
+                        *item.rendered_cover.borrow_mut() = track.cover_path.clone();
+                    }
+                }
+                if available > 0
+                    && track.cover_path.is_none()
+                    && state.metadata_ready.contains(&track.path)
+                    && !state.cover_pending.contains_key(&track.path)
+                    && !state.cover_attempted.contains(&track.path)
+                {
+                    jobs.push(((top - end).max(y - bottom).max(0.0), &track.path));
+                }
+            }
+            if visible != visible_covers {
+                for index in visible_covers.drain(..) {
+                    if let Some(item) = rows
+                        .get(index)
+                        .filter(|_| visible.binary_search(&index).is_err())
+                    {
+                        item.clear_cover();
+                    }
+                }
+                visible_covers = visible;
+            }
+            drop(rows);
+            jobs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let paths: Vec<_> = jobs
+                .into_iter()
+                .take(available)
+                .map(|(_, path)| path.clone())
+                .collect();
+            drop(state);
+            for path in paths {
+                start_cover_job(&model_update, path);
+            }
         }
     });
     (page.upcast(), search)
@@ -2335,16 +2490,31 @@ fn start_mpv(model: &Rc<RefCell<Model>>, app: &gtk::Application) {
                 "loop-file",
                 if state.repeat == 2 { "inf" } else { "no" }
             ]));
+            let _ = player.command(json!([
+                "set_property",
+                "replaygain",
+                state.replaygain.mpv_value()
+            ]));
             state.mpv = Some(player);
+            if let Some(path) = state.pending_play.take() {
+                if let Some(index) = state.tracks.iter().position(|t| t.path == path) {
+                    drop(state);
+                    play_index(&model, index);
+                    return;
+                }
+            }
         } else {
             shutdown_mpv(&mut state);
             state.status = Some(START_ERROR.into());
         }
         state.updates.request();
+        drop(state);
+        sync_mpris(&model);
     });
 }
 
 fn shutdown_mpv(state: &mut Model) {
+    state.pending_play = None;
     state.mpv.take();
     state.mpv_process.take();
 }
@@ -2370,7 +2540,7 @@ fn watch_mpv(player: &mut Mpv, model: &Rc<RefCell<Model>>) {
 }
 
 fn tick_mpv(model: &Rc<RefCell<Model>>, condition: glib::IOCondition) -> glib::ControlFlow {
-    let (ended, failed) = {
+    let (ended, gapless_advanced, failed) = {
         let mut state = model.borrow_mut();
         let Some(player) = state.mpv.as_mut() else {
             return glib::ControlFlow::Break;
@@ -2380,26 +2550,32 @@ fn tick_mpv(model: &Rc<RefCell<Model>>, condition: glib::IOCondition) -> glib::C
         let muted = player.muted.take();
         // HUP can accompany readable data. Keep the playback result until the
         // socket is drained, without asking a disconnected mpv to load.
-        let (ended, failed, command_error) = if matches!(outcome, ReadReady::Closing) {
-            (false, false, None)
-        } else {
-            (
-                std::mem::take(&mut player.ended),
-                std::mem::take(&mut player.failed),
-                player.error.take(),
-            )
-        };
+        let (ended, gapless_advanced, failed, command_error) =
+            if matches!(outcome, ReadReady::Closing) {
+                (false, false, false, None)
+            } else {
+                (
+                    std::mem::take(&mut player.ended),
+                    std::mem::take(&mut player.gapless_advanced),
+                    std::mem::take(&mut player.failed),
+                    player.error.take(),
+                )
+            };
         if let Some(volume) = volume {
             state.volume = volume.clamp(0.0, 100.0);
         }
         if let Some(muted) = muted {
             state.muted = muted;
         }
+        // Several complete files can be reported by one IPC read.
+        if gapless_advanced && (failed || ended) {
+            select_preloaded(&mut state);
+        }
         if failed {
             if let Some(current) = state.current {
                 state.failed_tracks.insert(current);
             }
-        } else if ended {
+        } else if ended || gapless_advanced {
             state.failed_tracks.clear();
         }
         if let ReadReady::Disconnected(error) = outcome {
@@ -2410,6 +2586,8 @@ fn tick_mpv(model: &Rc<RefCell<Model>>, condition: glib::IOCondition) -> glib::C
                 None => status,
             });
             state.updates.request();
+            drop(state);
+            sync_mpris(model);
             return glib::ControlFlow::Break;
         }
         if let Some(error) = command_error {
@@ -2418,7 +2596,7 @@ fn tick_mpv(model: &Rc<RefCell<Model>>, condition: glib::IOCondition) -> glib::C
         } else {
             state.updates.request_progress();
         }
-        (ended, failed)
+        (ended, gapless_advanced, failed)
     };
     if failed {
         let next = advance_index(&mut model.borrow_mut(), 1, true);
@@ -2430,15 +2608,81 @@ fn tick_mpv(model: &Rc<RefCell<Model>>, condition: glib::IOCondition) -> glib::C
                     "Не удалось воспроизвести предыдущий файл. Перешли к следующему треку.".into(),
                 );
             }
+        } else {
+            stop_playback(model);
         }
     } else if ended {
         next_track(model, 1, true);
+    } else if gapless_advanced {
+        handle_gapless_advance(model);
     }
+    sync_mpris(model);
     glib::ControlFlow::Continue
 }
 
+fn select_preloaded(state: &mut Model) -> Option<PathBuf> {
+    let next_idx = state
+        .gapless_next
+        .take()
+        .and_then(|path| state.tracks.iter().position(|track| track.path == path))
+        .or_else(|| advance_index(state, 1, false));
+    let index = next_idx?;
+    let path = state.tracks[index].path.clone();
+    state.current = Some(index);
+    if state.shuffle {
+        state.shuffle_order.record(&path);
+    }
+    if state.play_next.as_ref() == Some(&path) {
+        state.play_next = None;
+        state.queue_metadata_changed.insert(index);
+    }
+    state.updates.request();
+    Some(path)
+}
+
+fn handle_gapless_advance(model: &Rc<RefCell<Model>>) {
+    let Some(path) = select_preloaded(&mut model.borrow_mut()) else {
+        return;
+    };
+    preload_next_track(model);
+    save_session(model);
+    if !model.borrow().metadata_ready.contains(&path) {
+        start_metadata_job(model, vec![path.clone()]);
+    }
+    start_cover_job(model, path);
+    start_lyrics_job(model, false);
+    sync_mpris(model);
+}
+
+fn preload_next_track(model: &Rc<RefCell<Model>>) {
+    let mut state = model.borrow_mut();
+    let next_path = peek_next_index(
+        &state.tracks,
+        state.current,
+        state.repeat,
+        state.shuffle,
+        state.play_next.as_deref(),
+    )
+    .and_then(|index| state.tracks.get(index))
+    .map(|track| track.path.clone());
+    let next_str = next_path.as_deref().and_then(Path::to_str);
+    if let Some(player) = state.mpv.as_mut() {
+        if player.has_track() && player.set_next_track(next_str).is_ok() {
+            state.gapless_next = next_path;
+        } else {
+            state.gapless_next = None;
+        }
+    } else {
+        state.gapless_next = None;
+    }
+}
+
 fn play_index(model: &Rc<RefCell<Model>>, index: usize) {
-    model.borrow_mut().failed_tracks.clear();
+    {
+        let mut state = model.borrow_mut();
+        state.failed_tracks.clear();
+        state.last_open = state.next_job_id + 1;
+    }
     load_index(model, index);
 }
 
@@ -2449,6 +2693,10 @@ fn load_index(model: &Rc<RefCell<Model>>, index: usize) {
         return;
     }
     if state.mpv.is_none() {
+        if state.mpv_process.is_some() {
+            state.pending_play = Some(state.tracks[index].path.clone());
+            return;
+        }
         state.status = Some(
             "Не удалось запустить mpv. Проверь, что он установлен, и перезапусти плеер.".into(),
         );
@@ -2468,13 +2716,6 @@ fn load_index(model: &Rc<RefCell<Model>>, index: usize) {
         let _ = player.command(json!(["set_property", "pause", false]));
     }
     state.current = Some(index);
-    for (job_path, job) in &state.lyrics_jobs {
-        if job_path != &path {
-            // The user moved on. An in-flight result may still land in its own
-            // track, but further fallback requests are no longer worthwhile.
-            job.cancel.store(true, Ordering::Relaxed);
-        }
-    }
     if state.shuffle {
         state.shuffle_order.record(&path);
     }
@@ -2483,12 +2724,14 @@ fn load_index(model: &Rc<RefCell<Model>>, index: usize) {
         state.queue_metadata_changed.insert(index);
     }
     drop(state);
+    preload_next_track(model);
     save_session(model);
-    if !model.borrow().metadata_ready.contains(&path) && path.is_file() {
+    if !model.borrow().metadata_ready.contains(&path) {
         start_metadata_job(model, vec![path.clone()]);
     }
     start_cover_job(model, path);
     start_lyrics_job(model, false);
+    sync_mpris(model);
 }
 
 fn next_track(model: &Rc<RefCell<Model>>, direction: isize, automatic: bool) {
@@ -2521,10 +2764,13 @@ fn can_advance(state: &Model) -> bool {
 fn advance_index(state: &mut Model, direction: isize, skip_failed: bool) -> Option<usize> {
     if direction > 0 {
         if let Some(path) = &state.play_next {
-            if let Some(index) = state.tracks.iter().position(|track| &track.path == path) {
-                if !skip_failed || !state.failed_tracks.contains(&index) {
-                    return Some(index);
-                }
+            if let Some(index) = state
+                .tracks
+                .iter()
+                .position(|track| &track.path == path)
+                .filter(|index| !skip_failed || !state.failed_tracks.contains(index))
+            {
+                return Some(index);
             }
         }
     }
@@ -2570,517 +2816,276 @@ fn advance_index(state: &mut Model, direction: isize, skip_failed: bool) -> Opti
     next_index(current, state.tracks.len(), direction, state.repeat)
 }
 
-fn next_index(current: usize, count: usize, direction: isize, repeat: usize) -> Option<usize> {
-    if count == 0 {
-        return None;
-    }
-    if direction < 0 {
-        return Some(if current == 0 && repeat == 1 {
-            count - 1
-        } else {
-            current.saturating_sub(1)
-        });
-    }
-    if current + 1 < count {
-        Some(current + 1)
-    } else if repeat == 1 {
-        Some(0)
-    } else {
-        None
-    }
-}
-
 fn stop_playback(model: &Rc<RefCell<Model>>) {
     let mut state = model.borrow_mut();
+    state.pending_play = None;
+    state.last_open = state.next_job_id + 1;
+    state.gapless_next = None;
     state.updates.request();
     if let Some(player) = state.mpv.as_mut() {
         let _ = player.command(json!(["stop"]));
     }
+    drop(state);
+    sync_mpris(model);
 }
 
-fn append_paths(model: &Rc<RefCell<Model>>, paths: Vec<PathBuf>) {
-    let generation = {
-        let mut state = model.borrow_mut();
-        state.imports_pending += 1;
-        state.updates.request();
-        state.status = None;
-        state.import_generation
-    };
-    let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut found = Vec::new();
-        for path in paths {
-            collect_audio(&path, &mut found);
-        }
-        found.sort();
-        found.dedup();
-        let total = found.len();
-        // Session and mpv IPC use UTF-8 paths. Keep unsupported names out of saved queues.
-        found.retain(|path| path.to_str().is_some());
-        let unsupported = total - found.len();
-        let _ = sender.send((found, unsupported));
-    });
-    let model_result = model.clone();
-    glib::timeout_add_local(Duration::from_millis(100), move || {
-        match receiver.try_recv() {
-            Ok((paths, unsupported)) => {
-                let mut state = model_result.borrow_mut();
-                state.imports_pending = state.imports_pending.saturating_sub(1);
-                state.updates.request();
-                if generation != state.import_generation {
-                    return glib::ControlFlow::Break;
-                }
-                let found = !paths.is_empty();
-                let skipped = || format!("Пропущено файлов с именами вне UTF-8: {unsupported}.");
-                let mut fresh = Vec::new();
-                let mut known: std::collections::HashSet<PathBuf> = state
-                    .tracks
-                    .iter()
-                    .map(|track| track.path.clone())
-                    .collect();
-                for path in paths {
-                    if known.insert(path.clone()) {
-                        state.tracks.push(preview_track(path.clone()));
-                        fresh.push(path);
-                    }
-                }
-                if fresh.is_empty() {
-                    state.status = Some(if unsupported > 0 {
-                        skipped()
-                    } else if found {
-                        "Эти треки уже есть в очереди".into()
-                    } else {
-                        "Поддерживаемые аудиофайлы не найдены. Проверь папку и форматы файлов."
-                            .into()
-                    });
-                    return glib::ControlFlow::Break;
-                }
-                state.status = None;
-                state.library_revision += 1;
-                let start = state.current.is_none();
-                drop(state);
-                save_session(&model_result);
-                if start {
-                    play_index(&model_result, 0);
-                }
-                if unsupported > 0 {
-                    model_result.borrow_mut().status = Some(skipped());
-                }
-                start_metadata_job(&model_result, fresh);
-                glib::ControlFlow::Break
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                let mut state = model_result.borrow_mut();
-                state.imports_pending = state.imports_pending.saturating_sub(1);
-                state.updates.request();
-                if generation == state.import_generation {
-                    state.status =
-                        Some("Импорт прервался. Попробуй добавить файлы ещё раз.".into());
-                }
-                glib::ControlFlow::Break
-            }
-        }
-    });
-}
-
-fn restore_session(model: &Rc<RefCell<Model>>) {
-    let saved = match session::load() {
-        Ok(saved) => saved,
-        Err(error) if error.kind() == ErrorKind::NotFound => return,
-        Err(error) => {
-            eprintln!("Не удалось восстановить очередь: {error}");
-            return;
-        }
-    };
+fn set_paused(model: &Rc<RefCell<Model>>, paused: bool) {
     let mut state = model.borrow_mut();
-    let mut seen = std::collections::HashSet::new();
-    let mut paths = Vec::new();
-    for path in saved.paths {
-        if seen.insert(path.clone()) {
-            state.tracks.push(preview_track(path.clone()));
-            if path.is_file() {
-                paths.push(path);
-            }
+    let selected = state
+        .current
+        .or_else(|| (!state.tracks.is_empty()).then_some(0));
+    let Some(player) = state.mpv.as_mut() else {
+        return;
+    };
+    if player.has_track() {
+        if player
+            .command(json!(["set_property", "pause", paused]))
+            .is_ok()
+        {
+            player.paused = paused;
+            state.updates.request();
+            drop(state);
+            sync_mpris(model);
+        }
+    } else if !paused {
+        if let Some(index) = selected {
+            drop(state);
+            play_index(model, index);
         }
     }
-    state.current = saved
-        .current_path
-        .and_then(|path| state.tracks.iter().position(|track| track.path == path));
-    state.play_next = saved.play_next.filter(|path| {
-        state.tracks.iter().any(|track| &track.path == path)
-            && state
-                .current
-                .is_none_or(|index| &state.tracks[index].path != path)
+}
+
+fn set_volume_percent(model: &Rc<RefCell<Model>>, volume: f64, save_now: bool) {
+    let clamped = volume.clamp(0.0, 100.0);
+    {
+        let mut state = model.borrow_mut();
+        state.volume = clamped;
+        state.updates.request();
+        if let Some(player) = state.mpv.as_mut() {
+            let _ = player.set_volume(clamped);
+        }
+    }
+    sync_mpris(model);
+    if save_now {
+        save_session(model);
+    }
+}
+
+fn adjust_volume(model: &Rc<RefCell<Model>>, delta: f64) {
+    let current = model.borrow().volume;
+    set_volume_percent(model, current + delta, true);
+}
+
+fn set_repeat_mode(model: &Rc<RefCell<Model>>, mode: usize) {
+    let mode = mode % 3;
+    {
+        let mut state = model.borrow_mut();
+        state.repeat = mode;
+        state.updates.request();
+        if let Some(player) = state.mpv.as_mut() {
+            let _ = player.command(json!([
+                "set_property",
+                "loop-file",
+                if mode == 2 { "inf" } else { "no" }
+            ]));
+        }
+    }
+    preload_next_track(model);
+    sync_mpris(model);
+    save_session(model);
+}
+
+fn set_shuffle_mode(model: &Rc<RefCell<Model>>, enabled: bool) {
+    {
+        let mut state = model.borrow_mut();
+        state.shuffle = enabled;
+        state.shuffle_order = ShuffleOrder::default();
+        state.updates.request();
+    }
+    preload_next_track(model);
+    sync_mpris(model);
+    save_session(model);
+}
+
+fn set_playback_speed(model: &Rc<RefCell<Model>>, speed: f64) {
+    let clamped = speed.clamp(0.5, 2.0);
+    {
+        let mut state = model.borrow_mut();
+        state.speed = clamped;
+        state.updates.request();
+        if let Some(player) = state.mpv.as_mut() {
+            let _ = player.command(json!(["set_property", "speed", clamped]));
+        }
+    }
+    sync_mpris(model);
+}
+
+fn set_replaygain_mode(model: &Rc<RefCell<Model>>, mode: ReplayGainMode) {
+    {
+        let mut state = model.borrow_mut();
+        state.replaygain = mode;
+        state.updates.request();
+        if let Some(player) = state.mpv.as_mut() {
+            let _ = player.command(json!(["set_property", "replaygain", mode.mpv_value()]));
+        }
+    }
+    save_session(model);
+}
+
+fn start_mpris(model: &Rc<RefCell<Model>>, window: &gtk::ApplicationWindow) {
+    let initial = build_mpris_snapshot(&model.borrow());
+    let model_cmd = Rc::downgrade(model);
+    let window_cmd = window.downgrade();
+    let handle = MprisHandle::start(initial, move |command| {
+        if let (Some(model), Some(window)) = (model_cmd.upgrade(), window_cmd.upgrade()) {
+            handle_mpris_command(&model, &window, command);
+        }
     });
-    state.shuffle = saved.shuffle;
-    state.repeat = saved.repeat.min(2);
-    state.online_covers = saved.online_covers;
-    state.muted = saved.muted;
-    state.appearance = saved.appearance;
-    state.volume = saved.volume.clamp(0.0, 100.0);
-    state.speed = saved.speed.clamp(0.5, 2.0);
-    state.library_revision += 1;
-    let current_path = state
+    model.borrow_mut().mpris = Some(handle);
+}
+
+fn build_mpris_snapshot(state: &Model) -> MprisSnapshot {
+    let mpv = state.mpv.as_ref();
+    let playback_status = match mpv {
+        Some(player) if player.has_track() && !player.paused => {
+            mpris_server::PlaybackStatus::Playing
+        }
+        Some(player) if player.has_track() => mpris_server::PlaybackStatus::Paused,
+        _ => mpris_server::PlaybackStatus::Stopped,
+    };
+    let track = state
         .current
         .and_then(|index| state.tracks.get(index))
-        .map(|track| track.path.clone());
-    drop(state);
-    if let Some(path) = current_path.filter(|path| path.is_file()) {
-        if let Some(position) = paths.iter().position(|item| item == &path) {
-            paths.swap(0, position);
-        }
-        start_cover_job(model, path);
-    }
-    if !paths.is_empty() {
-        start_metadata_job(model, paths);
-    }
-}
-
-fn start_metadata_job(model: &Rc<RefCell<Model>>, mut paths: Vec<PathBuf>) {
-    {
-        let mut state = model.borrow_mut();
-        paths.retain(|path| state.metadata_pending.insert(path.clone()));
-    }
-    if paths.is_empty() {
-        return;
-    }
-    let indices: std::collections::HashMap<PathBuf, usize> = model
-        .borrow()
-        .tracks
-        .iter()
-        .enumerate()
-        .map(|(index, track)| (track.path.clone(), index))
-        .collect();
-    let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        for path in paths {
-            if sender.send(read_track(path)).is_err() {
-                break;
-            }
-        }
-    });
-    let model_result = model.clone();
-    glib::timeout_add_local(Duration::from_millis(100), move || {
-        let mut received = 0;
-        while received < 32 {
-            match receiver.try_recv() {
-                Ok(track) => {
-                    let mut state = model_result.borrow_mut();
-                    let selected = state
-                        .current
-                        .and_then(|index| state.tracks.get(index))
-                        .filter(|current| current.path == track.path)
-                        .map(|current| current.path.clone());
-                    merge_metadata(&mut state, &indices, track);
-                    drop(state);
-                    if let Some(path) = selected {
-                        start_cover_job(&model_result, path);
-                        start_lyrics_job(&model_result, false);
-                    }
-                    received += 1;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    return glib::ControlFlow::Break
-                }
-            }
-        }
-        glib::ControlFlow::Continue
-    });
-}
-
-fn merge_metadata(
-    state: &mut Model,
-    indices: &std::collections::HashMap<PathBuf, usize>,
-    mut track: Track,
-) {
-    state.metadata_pending.remove(&track.path);
-    let index = indices
-        .get(&track.path)
-        .copied()
-        .filter(|&index| {
-            state
-                .tracks
-                .get(index)
-                .is_some_and(|existing| existing.path == track.path)
-        })
-        .or_else(|| {
-            state
-                .tracks
-                .iter()
-                .position(|existing| existing.path == track.path)
+        .map(|track| {
+            let duration = mpv
+                .map(|player| player.duration)
+                .filter(|d| *d > 0.0)
+                .unwrap_or(track.duration);
+            MprisTrack::from_track(track, duration)
         });
-    if let Some(index) = index {
-        let existing = &mut state.tracks[index];
-        track.cover_path = existing.cover_path.take();
-        let first_metadata = state.metadata_ready.insert(track.path.clone());
-        if track.cover_path.is_none()
-            && state.online_covers
-            && (first_metadata || cover_identity(existing) != cover_identity(&track))
-        {
-            state.cover_attempted.remove(&track.path);
-        }
-        if lyric_timing::rank(&track.lyrics) < lyric_timing::rank(&existing.lyrics) {
-            track.lyrics = std::mem::take(&mut existing.lyrics);
-        }
-        *existing = track;
-        state.queue_metadata_changed.insert(index);
-        state.updates.request();
+    let available = !state.tracks.is_empty() && mpv.is_some();
+    let position_secs = mpv.map_or(0.0, |player| player.position(state.speed));
+    let can_seek = mpv.is_some_and(|player| player.loaded && player.duration > 0.0);
+    MprisSnapshot {
+        playback_status,
+        loop_status: mpris::repeat_to_loop_status(state.repeat),
+        shuffle: state.shuffle,
+        volume: if state.muted {
+            0.0
+        } else {
+            (state.volume / 100.0).clamp(0.0, 1.0)
+        },
+        rate: state.speed,
+        position_secs,
+        track,
+        can_go_next: available && can_advance(state),
+        can_go_previous: available && (!state.shuffle || state.shuffle_order.has_previous()),
+        can_play: available,
+        can_pause: available,
+        can_seek,
     }
 }
 
-fn forget_lyrics_lookup(state: &mut Model, path: &Path) {
-    if let Some(job) = state.lyrics_jobs.remove(path) {
-        job.cancel.store(true, Ordering::Relaxed);
+fn sync_mpris(model: &Rc<RefCell<Model>>) {
+    let state = model.borrow();
+    if let Some(mpris) = state.mpris.as_ref() {
+        mpris.sync(build_mpris_snapshot(&state));
     }
-    state.lyrics_pending.remove(path);
-    state.lyrics_results.remove(path);
 }
 
-/// At most two requests at once; results belong to the file, never to the open view.
-fn start_lyrics_job(model: &Rc<RefCell<Model>>, retry: bool) {
-    let track = {
-        let mut state = model.borrow_mut();
-        let Some(path) = state
-            .current
-            .and_then(|i| state.tracks.get(i))
-            .map(|track| track.path.clone())
-        else {
-            return;
-        };
-        if retry {
-            if let Some(old) = state.lyrics_jobs.remove(&path) {
-                old.cancel.store(true, Ordering::Relaxed);
-                state.lyrics_pending.remove(&path);
-            }
-            state.lyrics_results.remove(&path);
-        }
-        let track = &state.tracks[state.current.unwrap()];
-        if !state.metadata_ready.contains(&path)
-            || lyric_timing::quality(&track.lyrics) >= 3
-            || state.lyrics_pending.contains(&path)
-            || state.lyrics_results.contains_key(&path)
-            || state.lyrics_pending.len() >= 2
-        {
-            return;
-        }
-        let track = track.clone();
-        state.lyrics_sequence = state.lyrics_sequence.wrapping_add(1);
-        let token = state.lyrics_sequence;
-        let cancel = Arc::new(AtomicBool::new(false));
-        state.lyrics_jobs.insert(
-            path.clone(),
-            LyricsJob {
-                token,
-                cancel: cancel.clone(),
-            },
-        );
-        state.lyrics_pending.insert(path.clone());
-        state.updates.request();
-        (track, token, cancel)
-    };
-    let (track, token, cancel) = track;
-    let path = track.path.clone();
-    if retry {
-        lyrics::clear_lookup(&track);
+fn emit_mpris_seeked(model: &Rc<RefCell<Model>>, position_secs: f64) {
+    let state = model.borrow();
+    if let Some(mpris) = state.mpris.as_ref() {
+        mpris.emit_seeked(position_secs);
     }
+}
 
-    // Stream each quality upgrade to the main loop. A line-synced result can
-    // become visible while word-level cues are still in flight.
-    let (sender, receiver) = std::sync::mpsc::channel::<Vec<Lyric>>();
-    let events = Rc::new(RefCell::new(receiver));
-    let event_model = Rc::downgrade(model);
-    let event_path = path.clone();
-    glib::timeout_add_local(Duration::from_millis(20), move || loop {
-        let next = events.borrow_mut().try_recv();
-        match next {
-            Ok(lines) => {
-                let Some(model) = event_model.upgrade() else {
-                    return glib::ControlFlow::Break;
-                };
+fn handle_mpris_command(
+    model: &Rc<RefCell<Model>>,
+    window: &gtk::ApplicationWindow,
+    command: MprisCommand,
+) {
+    match command {
+        MprisCommand::Raise => window.present(),
+        MprisCommand::Quit => window.close(),
+        MprisCommand::Play => set_paused(model, false),
+        MprisCommand::Pause => set_paused(model, true),
+        MprisCommand::PlayPause => {
+            playback_controls::toggle_play(model);
+        }
+        MprisCommand::Stop => stop_playback(model),
+        MprisCommand::Next => next_track(model, 1, false),
+        MprisCommand::Previous => next_track(model, -1, false),
+        MprisCommand::Seek(offset_us) => {
+            let mut seeked = None;
+            {
                 let mut state = model.borrow_mut();
-                if state
-                    .lyrics_jobs
-                    .get(&event_path)
-                    .is_some_and(|job| job.token == token)
+                let speed = state.speed;
+                state.updates.request();
+                if let Some(player) = state.mpv.as_mut() {
+                    let target = player.position(speed) + offset_us as f64 / 1_000_000.0;
+                    if playback_controls::seek_absolute(player, target) {
+                        seeked = Some(player.position(speed));
+                    }
+                }
+            }
+            if let Some(pos) = seeked {
+                emit_mpris_seeked(model, pos);
+            }
+        }
+        MprisCommand::SetPosition {
+            track_id,
+            position_us,
+        } => {
+            let matches_current = {
+                let state = model.borrow();
+                state
+                    .current
+                    .and_then(|index| state.tracks.get(index))
+                    .is_some_and(|track| mpris::track_id_for_path(&track.path) == track_id)
+            };
+            if matches_current {
+                let mut seeked = None;
                 {
-                    if let Some(track) = state
-                        .tracks
-                        .iter_mut()
-                        .find(|track| track.path == event_path)
-                    {
-                        if lyric_timing::rank(&lines) > lyric_timing::rank(&track.lyrics) {
-                            track.lyrics = lines;
+                    let mut state = model.borrow_mut();
+                    let speed = state.speed;
+                    state.updates.request();
+                    if let Some(player) = state.mpv.as_mut() {
+                        let target = position_us as f64 / 1_000_000.0;
+                        if target >= 0.0
+                            && target <= player.duration
+                            && playback_controls::seek_absolute(player, target)
+                        {
+                            seeked = Some(player.position(speed));
                         }
                     }
-                    state.updates.request();
+                }
+                if let Some(pos) = seeked {
+                    emit_mpris_seeked(model, pos);
                 }
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {
-                return glib::ControlFlow::Continue;
-            }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                return glib::ControlFlow::Break;
+        }
+        MprisCommand::OpenUri(uri) => {
+            if let Ok((path, _)) = glib::filename_from_uri(&uri) {
+                open_paths(model, vec![path]);
             }
         }
-    });
-
-    let task_cancel = cancel.clone();
-    let task = gtk::gio::spawn_blocking(move || {
-        let mut emit = |lines: &[Lyric]| {
-            let _ = sender.send(lines.to_vec());
-        };
-        lyrics::online_lyrics_with(&track, task_cancel, &mut emit)
-    });
-    let model = Rc::downgrade(model);
-    glib::MainContext::default().spawn_local(async move {
-        let result = task
-            .await
-            .unwrap_or_else(|_| Err("Поиск прервался. Нажми «Искать снова».".into()));
-        let Some(model) = model.upgrade() else { return };
-        let mut state = model.borrow_mut();
-        if !state
-            .lyrics_jobs
-            .get(&path)
-            .is_some_and(|job| job.token == token)
-        {
-            return;
+        MprisCommand::SetLoopStatus(status) => {
+            set_repeat_mode(model, mpris::loop_status_to_repeat(status));
         }
-        state.lyrics_pending.remove(&path);
-        state.lyrics_jobs.remove(&path);
-        state.updates.request();
-        let cancelled = cancel.load(Ordering::Relaxed);
-        let message = match result {
-            Ok(lines) if !lines.is_empty() => {
-                let quality = lyric_timing::quality(&lines);
-                if let Some(track) = state.tracks.iter_mut().find(|track| track.path == path) {
-                    if lyric_timing::rank(&lines) > lyric_timing::rank(&track.lyrics) {
-                        track.lyrics = lines;
-                    }
-                }
-                (!cancelled).then(|| {
-                    if quality >= 3 {
-                        "Текст найден".to_string()
-                    } else if quality >= 2 {
-                        "Найдена построчная синхронизация".to_string()
-                    } else {
-                        "Текст найден".to_string()
-                    }
-                })
+        MprisCommand::SetShuffle(enabled) => set_shuffle_mode(model, enabled),
+        MprisCommand::SetVolume(volume) => {
+            let percent = (volume * 100.0).clamp(0.0, 100.0);
+            if percent > 0.0 && model.borrow().muted {
+                playback_controls::toggle_mute(model);
             }
-            Ok(_) => {
-                (!cancelled).then(|| "Текст пока не найден. Можно попробовать ещё раз.".to_string())
-            }
-            Err(error) => (!cancelled).then_some(error),
-        };
-        if let Some(message) = message {
-            state.lyrics_results.insert(path.clone(), message);
+            set_volume_percent(model, percent, true);
         }
-        drop(state);
-        start_lyrics_job(&model, false);
-    });
-}
-
-#[derive(PartialEq, Eq)]
-enum CoverLookup {
-    Active,
-    Removed,
-}
-
-fn forget_cover_lookup(state: &mut Model, path: &Path) {
-    state.cover_attempted.remove(path);
-    if let Some(lookup) = state.cover_pending.get_mut(path) {
-        // Keep counting the job until it finishes and reserve this path for its completion.
-        *lookup = CoverLookup::Removed;
-    }
-}
-
-fn cover_identity(track: &Track) -> (&str, &str, &str) {
-    (&track.title, &track.artist, &track.album)
-}
-
-fn begin_cover_lookup(state: &mut Model, path: &Path) -> Option<(Track, bool)> {
-    let track = state.tracks.iter().find(|track| track.path == path)?;
-    if track.cover_path.is_some()
-        || state.cover_attempted.contains(path)
-        || state.cover_pending.contains_key(path)
-    {
-        return None;
-    }
-    state
-        .cover_pending
-        .insert(path.to_owned(), CoverLookup::Active);
-    state.cover_attempted.insert(path.to_owned());
-    state.updates.request();
-    // Use the actual tags, including the album, when searching the CSV.
-    Some((
-        track.clone(),
-        state.online_covers && state.metadata_ready.contains(path),
-    ))
-}
-
-// Return whether the current queue entry needs a fresh lookup.
-fn finish_cover_lookup(
-    state: &mut Model,
-    path: &Path,
-    identity: (&str, &str, &str),
-    online: bool,
-    result: Option<Option<PathBuf>>,
-) -> bool {
-    let Some(pending) = state.cover_pending.remove(path) else {
-        return false;
-    };
-    state.updates.request();
-    let Some(track) = state.tracks.iter_mut().find(|track| track.path == path) else {
-        state.cover_attempted.remove(path);
-        return false;
-    };
-    if pending == CoverLookup::Removed {
-        return true;
-    }
-    let Some(cover) = result else {
-        state.cover_attempted.remove(path);
-        return false;
-    };
-    let retry = cover.is_none()
-        && state.online_covers
-        && state.metadata_ready.contains(path)
-        && (!online || cover_identity(track) != identity);
-    track.cover_path = cover;
-    if retry {
-        state.cover_attempted.remove(path);
-    } else {
-        state.cover_attempted.insert(path.to_owned());
-    }
-    retry
-}
-
-fn start_cover_job(model: &Rc<RefCell<Model>>, path: PathBuf) {
-    let Some((selected, online)) = begin_cover_lookup(&mut model.borrow_mut(), &path) else {
-        return;
-    };
-    let (title, artist, album) = cover_identity(&selected);
-    let identity = (title.to_owned(), artist.to_owned(), album.to_owned());
-    let task = gtk::gio::spawn_blocking(move || {
-        extract_cover(&selected.path)
-            .or_else(|| online.then(|| cover_art::online_cover(&selected)).flatten())
-    });
-    let model = Rc::downgrade(model);
-    glib::MainContext::default().spawn_local(async move {
-        let result = task.await.ok();
-        let Some(model) = model.upgrade() else { return };
-        let retry = finish_cover_lookup(
-            &mut model.borrow_mut(),
-            &path,
-            (&identity.0, &identity.1, &identity.2),
-            online,
-            result,
-        );
-        if retry {
-            start_cover_job(&model, path);
+        MprisCommand::SetRate(rate) => {
+            set_playback_speed(model, rate);
+            save_session(model);
         }
-    });
+    }
 }
 
 fn schedule_session_save(
@@ -3121,10 +3126,407 @@ fn save_session(model: &Rc<RefCell<Model>>) {
         appearance: state.appearance,
         volume: state.volume,
         speed: state.speed,
+        replaygain: state.replaygain,
     };
     if let Err(error) = session::save(saved) {
         eprintln!("Не удалось сохранить очередь: {error}");
     }
+}
+
+fn build_settings_page(model: &Rc<RefCell<Model>>, sidebar: &gtk::Box) -> gtk::ScrolledWindow {
+    let scroll = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
+    scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    scroll.set_overlay_scrolling(true);
+    scroll.set_shadow_type(gtk::ShadowType::None);
+    scroll.style_context().add_class("settings-page");
+
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 16);
+    scroll.add(&content);
+    content.set_margin_top(20);
+    content.set_margin_bottom(16);
+    content.set_margin_start(24);
+    content.set_margin_end(24);
+    content.pack_start(&settings_text("Настройки", "heading"), false, false, 0);
+
+    let playback = settings_section(&content, "Воспроизведение");
+    let speed_block = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    speed_block.style_context().add_class("settings-speed");
+    let speed_header = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    speed_header.pack_start(&settings_text("Скорость", "settings-label"), true, true, 0);
+    let speed_value = settings_text(&format!("{:.2}×", model.borrow().speed), "speed-value");
+    speed_value.set_xalign(0.5);
+    speed_header.pack_end(&speed_value, false, false, 0);
+    speed_block.pack_start(&speed_header, false, false, 0);
+    let speed = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.5, 2.0, 0.05);
+    speed.set_value(model.borrow().speed);
+    speed.set_draw_value(false);
+    let speed_save = Rc::new(RefCell::new(None));
+    let syncing_speed = Rc::new(Cell::new(false));
+    let speed_sync = syncing_speed.clone();
+    let speed_widget = speed.downgrade();
+    let speed_model = model.clone();
+    model.borrow().updates.listen(&speed, move || {
+        let value = speed_model.borrow().speed;
+        if let Some(slider) = speed_widget
+            .upgrade()
+            .filter(|w| !w.has_grab() && (w.value() - value).abs() > 0.0001)
+        {
+            speed_sync.set(true);
+            slider.set_value(value);
+            speed_sync.set(false);
+        }
+    });
+    speed.connect_value_changed({
+        let model = model.clone();
+        move |scale| {
+            if syncing_speed.get() {
+                return;
+            }
+            set_playback_speed(&model, scale.value());
+            schedule_session_save(&model, &speed_save);
+        }
+    });
+    describe_control(&speed, "Скорость воспроизведения");
+    speed.style_context().add_class("settings-speed-slider");
+    speed.connect_value_changed(move |scale| {
+        speed_value.set_text(&format!("{:.2}×", scale.value()));
+    });
+    speed_block.pack_start(&speed, false, false, 0);
+
+    let presets = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    presets.set_homogeneous(true);
+    presets.style_context().add_class("speed-segments");
+    for value in [0.75, 1.0, 1.25, 1.5, 2.0] {
+        let preset = gtk::ToggleButton::with_label(&format!("{value}×"));
+        preset.style_context().add_class("speed-preset");
+        let matches = move |speed: f64| (speed - value).abs() < 0.001;
+        preset.set_active(matches(speed.value()));
+        let group_update = Rc::new(Cell::new(false));
+        let slider = speed.downgrade();
+        let updating = group_update.clone();
+        preset.connect_toggled(move |button| {
+            if updating.get() {
+                return;
+            }
+            if let Some(slider) = slider.upgrade() {
+                slider.set_value(value);
+                // Clicking the current preset keeps it selected.
+                if !button.is_active() {
+                    button.set_active(true);
+                }
+            }
+        });
+        let button = preset.downgrade();
+        speed.connect_value_changed(move |scale| {
+            if let Some(button) = button.upgrade() {
+                group_update.set(true);
+                button.set_active(matches(scale.value()));
+                group_update.set(false);
+            }
+        });
+        presets.pack_start(&preset, true, true, 0);
+    }
+    speed_block.pack_start(&presets, false, false, 0);
+    playback.pack_start(&speed_block, false, false, 0);
+
+    playback.pack_start(
+        &gtk::Separator::new(gtk::Orientation::Horizontal),
+        false,
+        false,
+        0,
+    );
+    let rg_block = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    let (rg_row, _) = settings_row(
+        "ReplayGain",
+        "Выравнивать громкость треков по тегам ReplayGain.",
+    );
+    let rg_segments = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    rg_segments.set_homogeneous(true);
+    rg_segments.set_valign(gtk::Align::Center);
+    rg_segments.style_context().add_class("speed-segments");
+    let rg_buttons: Rc<RefCell<Vec<(ReplayGainMode, gtk::ToggleButton)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let rg_updating = Rc::new(Cell::new(false));
+    let current_rg = model.borrow().replaygain;
+    for mode in ReplayGainMode::ALL {
+        let button = gtk::ToggleButton::with_label(mode.label());
+        button.style_context().add_class("speed-preset");
+        button.set_active(mode == current_rg);
+        describe_control(&button, &format!("ReplayGain: {}", mode.label()));
+        let model_rg = model.clone();
+        let all_buttons = rg_buttons.clone();
+        let updating = rg_updating.clone();
+        button.connect_toggled(move |btn| {
+            if updating.get() {
+                return;
+            }
+            if !btn.is_active() {
+                if model_rg.borrow().replaygain == mode {
+                    updating.set(true);
+                    btn.set_active(true);
+                    updating.set(false);
+                }
+                return;
+            }
+            updating.set(true);
+            for (other_mode, other_btn) in all_buttons.borrow().iter() {
+                if *other_mode != mode && other_btn.is_active() {
+                    other_btn.set_active(false);
+                }
+            }
+            updating.set(false);
+            set_replaygain_mode(&model_rg, mode);
+        });
+        rg_segments.pack_start(&button, true, true, 0);
+        rg_buttons.borrow_mut().push((mode, button));
+    }
+    rg_segments.connect_destroy(move |_| rg_buttons.borrow_mut().clear());
+    rg_row.pack_end(&rg_segments, false, false, 0);
+    rg_block.pack_start(&rg_row, false, false, 0);
+    playback.pack_start(&rg_block, false, false, 0);
+
+    let appearance = settings_section(&content, "Интерфейс");
+    let saved = model.borrow().appearance;
+    let background = settings_switch(
+        &appearance,
+        "Динамический фон",
+        "Слегка тонировать область плеера цветом обложки.",
+        saved.dynamic_background,
+    );
+    background.connect_active_notify({
+        let model = model.clone();
+        move |switch| {
+            model.borrow_mut().appearance.dynamic_background = switch.is_active();
+            theme::set_dynamic(switch.is_active());
+            request_ui(&model);
+            save_session(&model);
+        }
+    });
+    let animations = settings_switch(
+        &appearance,
+        "Анимации",
+        "Плавные переходы между обложками, экранами и состояниями кнопок.",
+        saved.animations,
+    );
+    animations.connect_active_notify({
+        let model = model.clone();
+        move |switch| {
+            model.borrow_mut().appearance.animations = switch.is_active();
+            set_decorative_motion(switch.is_active());
+            if let Some(window) = switch.toplevel() {
+                sync_stack_motion(&window);
+            }
+            save_session(&model);
+        }
+    });
+    let expanded = settings_switch(
+        &appearance,
+        "Расширенная боковая панель",
+        "Показывать названия разделов рядом с иконками.",
+        saved.expanded_sidebar,
+    );
+    expanded.connect_active_notify({
+        let model = model.clone();
+        let sidebar = sidebar.downgrade();
+        move |switch| {
+            model.borrow_mut().appearance.expanded_sidebar = switch.is_active();
+            if let Some(sidebar) = sidebar.upgrade() {
+                apply_sidebar_mode(&sidebar, switch.is_active());
+            }
+            save_session(&model);
+        }
+    });
+
+    let library = settings_section(&content, "Библиотека");
+    let (cover_row, _) = settings_row(
+        "Обложки из интернета",
+        "Загружать недостающие обложки из Яндекс Музыки по CSV.",
+    );
+    let covers = gtk::Switch::new();
+    covers.set_active(model.borrow().online_covers);
+    covers.set_valign(gtk::Align::Center);
+    describe_control(&covers, "Загружать обложки из Яндекс Музыки");
+    cover_row.pack_end(&covers, false, false, 0);
+    library.pack_start(&cover_row, false, false, 0);
+    let model_covers = model.clone();
+    covers.connect_active_notify(move |button| {
+        model_covers.borrow_mut().online_covers = button.is_active();
+        save_session(&model_covers);
+        if button.is_active() {
+            model_covers.borrow_mut().cover_attempted.clear();
+            let current = {
+                let state = model_covers.borrow();
+                state
+                    .current
+                    .and_then(|index| state.tracks.get(index).map(|track| track.path.clone()))
+            };
+            if let Some(path) = current {
+                start_cover_job(&model_covers, path);
+            }
+        }
+    });
+
+    library.pack_start(
+        &gtk::Separator::new(gtk::Orientation::Horizontal),
+        false,
+        false,
+        0,
+    );
+    let connected = cover_art::has_index();
+    let (csv_row, status) = settings_row(
+        "CSV Яндекс Музыки",
+        if connected {
+            "Плейлист подключён"
+        } else {
+            "Плейлист пока не подключён"
+        },
+    );
+    let csv_button = gtk::Button::with_label(if connected {
+        "Заменить…"
+    } else {
+        "Выбрать…"
+    });
+    csv_button.set_valign(gtk::Align::Center);
+    csv_button.style_context().add_class("lyrics-action");
+    csv_row.pack_end(&csv_button, false, false, 0);
+    library.pack_start(&csv_row, false, false, 0);
+    let model_index = model.clone();
+    csv_button.connect_clicked(move |button| {
+        let parent = button
+            .toplevel()
+            .and_then(|widget| widget.downcast::<gtk::Window>().ok());
+        let chooser = gtk::FileChooserDialog::with_buttons(
+            Some("Выбрать CSV плейлиста"),
+            parent.as_ref(),
+            gtk::FileChooserAction::Open,
+            &[
+                ("Отмена", gtk::ResponseType::Cancel),
+                ("Подключить", gtk::ResponseType::Accept),
+            ],
+        );
+        chooser.set_modal(true);
+        chooser.set_destroy_with_parent(true);
+        let filter = gtk::FileFilter::new();
+        filter.set_name(Some("Плейлисты CSV"));
+        filter.add_pattern("*.[cC][sS][vV]");
+        chooser.add_filter(filter);
+        let status = status.clone();
+        let button = button.clone();
+        let model = model_index.clone();
+        chooser.connect_response(move |chooser, response| {
+            if let Some(path) = (response == gtk::ResponseType::Accept)
+                .then(|| chooser.filename())
+                .flatten()
+            {
+                button.set_sensitive(false);
+                let task = gtk::gio::spawn_blocking(move || cover_art::install_index(&path));
+                let button = button.clone();
+                let model = model.clone();
+                let status = status.clone();
+                glib::MainContext::default().spawn_local(async move {
+                    let result = task
+                        .await
+                        .unwrap_or_else(|_| Err("Не удалось загрузить CSV.".into()));
+                    button.set_sensitive(true);
+                    match result {
+                        Ok(()) => {
+                            status.set_text("Плейлист подключён");
+                            status.style_context().remove_class("error");
+                            button.set_label("Заменить…");
+                            let current = {
+                                let mut state = model.borrow_mut();
+                                state.cover_pending.clear();
+                                state.cover_attempted.clear();
+                                state
+                                    .current
+                                    .and_then(|index| state.tracks.get(index))
+                                    .map(|track| track.path.clone())
+                            };
+                            if let Some(path) = current {
+                                start_cover_job(&model, path);
+                            }
+                        }
+                        Err(error) => {
+                            status.set_text(&error);
+                            status.style_context().add_class("error");
+                        }
+                    }
+                });
+            }
+            chooser.close();
+        });
+        motion::animate_buttons(chooser.upcast_ref());
+        chooser.show();
+    });
+
+    let info = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    info.style_context().add_class("settings-info");
+    info.pack_start(
+        &symbolize("dialog-information-symbolic", 16),
+        false,
+        false,
+        0,
+    );
+    info.pack_start(
+        &settings_text(
+            "Если локального текста нет, плеер ищет его в LRCLIB.",
+            "settings-note",
+        ),
+        true,
+        true,
+        0,
+    );
+    content.pack_start(&info, false, false, 0);
+    scroll
+}
+
+fn settings_switch(section: &gtk::Box, title: &str, note: &str, active: bool) -> gtk::Switch {
+    if !section.children().is_empty() {
+        section.add(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    }
+    let (row, _) = settings_row(title, note);
+    let control = gtk::Switch::new();
+    control.set_active(active);
+    control.set_valign(gtk::Align::Center);
+    describe_control(&control, title);
+    row.pack_end(&control, false, false, 0);
+    section.add(&row);
+    control
+}
+
+fn settings_text(text: &str, class: &str) -> gtk::Label {
+    let label = gtk::Label::new(Some(text));
+    label.set_xalign(0.0);
+    label.set_line_wrap(true);
+    label.set_line_wrap_mode(gtk::pango::WrapMode::WordChar);
+    label.style_context().add_class(class);
+    label
+}
+
+fn settings_section(content: &gtk::Box, title: &str) -> gtk::Box {
+    let section = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    section.pack_start(
+        &settings_text(title, "settings-section-title"),
+        false,
+        false,
+        0,
+    );
+    let surface = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    surface.style_context().add_class("settings-section");
+    section.pack_start(&surface, false, false, 0);
+    content.pack_start(&section, false, false, 0);
+    surface
+}
+
+fn settings_row(title: &str, note: &str) -> (gtk::Box, gtk::Label) {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+    row.style_context().add_class("settings-row");
+    let labels = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    let note = settings_text(note, "settings-note");
+    labels.pack_start(&settings_text(title, "settings-label"), false, false, 0);
+    labels.pack_start(&note, false, false, 0);
+    row.pack_start(&labels, true, true, 0);
+    (row, note)
 }
 
 fn active_window() -> Option<gtk::Window> {

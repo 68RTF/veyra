@@ -1,4 +1,3 @@
-use gtk::prelude::*;
 use gtk::{
     gdk::prelude::GdkPixbufExt,
     gdk_pixbuf::{Colorspace, InterpType, Pixbuf},
@@ -13,20 +12,19 @@ use std::{
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Kind {
-    Current(i32),
+    Current,
     Queue,
 }
 
 const HERO_PIXELS: i32 = 752;
 
 type Key = (PathBuf, Kind);
-type CacheEntry = (Key, Option<Rc<Artwork>>);
 use crate::UiUpdates;
 
 #[derive(Default)]
 struct Cache {
-    current: VecDeque<CacheEntry>,
-    queue: VecDeque<CacheEntry>,
+    current: VecDeque<(PathBuf, Option<Rc<Artwork>>)>,
+    queue: VecDeque<(PathBuf, Option<Rc<Artwork>>)>,
     pending: HashMap<Key, Vec<Weak<UiUpdates>>>,
 }
 
@@ -77,9 +75,9 @@ impl Pixels {
 }
 
 impl Cache {
-    fn entries(&mut self, kind: Kind) -> &mut VecDeque<CacheEntry> {
+    fn entries(&mut self, kind: Kind) -> &mut VecDeque<(PathBuf, Option<Rc<Artwork>>)> {
         match kind {
-            Kind::Current(_) => &mut self.current,
+            Kind::Current => &mut self.current,
             Kind::Queue => &mut self.queue,
         }
     }
@@ -92,29 +90,17 @@ pub(crate) fn get(
     updates: &Rc<UiUpdates>,
 ) -> Option<Option<Rc<Artwork>>> {
     let Some(path) = path else { return Some(None) };
-    let pixels = hero_pixels();
-    let kind = if current {
-        Kind::Current(pixels)
-    } else {
-        Kind::Queue
-    };
     CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if let Some(index) = cache
-            .current
-            .iter()
-            .position(|(key, _)| key.0 == path && (!current || key.1 == kind))
-        {
+        if let Some(index) = cache.current.iter().position(|(key, _)| key == path) {
             let entry = cache.current.remove(index).unwrap();
             let result = entry.1.clone();
             cache.current.push_front(entry);
             return Some(result);
         }
+        let kind = if current { Kind::Current } else { Kind::Queue };
         let entries = cache.entries(kind);
-        if let Some(index) = entries
-            .iter()
-            .position(|(key, _)| key.0 == path && key.1 == kind)
-        {
+        if let Some(index) = entries.iter().position(|(key, _)| key == path) {
             let entry = entries.remove(index).unwrap();
             let result = entry.1.clone();
             entries.push_front(entry);
@@ -122,7 +108,7 @@ pub(crate) fn get(
         }
         // Prefer a full-size decode already in flight over a second thumbnail decode.
         let key = (path.to_owned(), kind);
-        let preferred = (key.0.clone(), Kind::Current(pixels));
+        let preferred = (key.0.clone(), Kind::Current);
         let pending_key = if cache.pending.contains_key(&preferred) {
             &preferred
         } else {
@@ -172,40 +158,19 @@ pub(crate) fn get(
                     }
                 }
                 let entries = cache.entries(kind);
-                entries.push_front((key, result));
-                entries.truncate(if matches!(kind, Kind::Current(_)) {
-                    4
-                } else {
-                    128
-                });
+                entries.push_front((key.0, result));
+                entries.truncate(if kind == Kind::Current { 4 } else { 128 });
             });
         });
         None
     })
 }
 
-fn hero_pixels_for_scale(scale: i32) -> i32 {
-    (384 * scale.clamp(1, 2)).min(HERO_PIXELS)
-}
-
-// Ask GTK on its main thread, then pass a plain pixel limit to decoding. Keep
-// both densities in the bounded cache and re-decode after moving to HiDPI.
-pub(crate) fn hero_pixels() -> i32 {
-    let scale = gtk::Window::list_toplevels()
-        .iter()
-        .filter(|window| window.is_mapped())
-        .map(|window| window.scale_factor())
-        .max()
-        .unwrap_or(1);
-    hero_pixels_for_scale(scale)
-}
-
-pub(crate) const QUEUE_THUMB_PIXELS: i32 = 40;
-
 fn decode(path: &Path, kind: Kind) -> Option<Decoded> {
-    let limit = match kind {
-        Kind::Current(pixels) => pixels,
-        Kind::Queue => QUEUE_THUMB_PIXELS,
+    let limit = if kind == Kind::Current {
+        HERO_PIXELS
+    } else {
+        44
     };
     let (width, height) = Pixbuf::file_info(path).map(|(_, width, height)| (width, height))?;
     let shortest = width.min(height);
@@ -224,7 +189,7 @@ fn decode(path: &Path, kind: Kind) -> Option<Decoded> {
         true,
     )
     .ok()?;
-    let current = matches!(kind, Kind::Current(_));
+    let current = kind == Kind::Current;
     let hue = current
         .then(|| {
             let ratio = 48.0 / f64::from(pixbuf.width().max(pixbuf.height()));
@@ -241,7 +206,7 @@ fn decode(path: &Path, kind: Kind) -> Option<Decoded> {
             .then(|| rounded(&pixbuf, pixbuf.width().min(pixbuf.height()), 0.0))
             .flatten(),
         mini: current.then(|| rounded(&pixbuf, 48, 8.0)).flatten(),
-        thumb: rounded(&pixbuf, QUEUE_THUMB_PIXELS, 8.0)?,
+        thumb: rounded(&pixbuf, 44, 8.0)?,
         backdrop: current.then(|| rounded(&pixbuf, 32, 0.0)).flatten(),
         hue,
     })
@@ -255,14 +220,7 @@ fn rounded(pixbuf: &Pixbuf, size: i32, radius: f64) -> Option<Pixels> {
     let x = (pixbuf.width() - square) / 2;
     let y = (pixbuf.height() - square) / 2;
     let cropped = pixbuf.new_subpixbuf(x, y, square, square);
-    // The common square cover is already decoded at the requested size.
-    // Re-scaling it would allocate another full-size RGB/RGBA buffer.
-    // Keep the copy for subrectangles so their larger parent stride is not retained.
-    let scaled = if pixbuf.width() == size && pixbuf.height() == size {
-        pixbuf.clone()
-    } else {
-        cropped.scale_simple(size, size, InterpType::Bilinear)?
-    };
+    let scaled = cropped.scale_simple(size, size, InterpType::Bilinear)?;
     let scaled = if scaled.has_alpha() {
         scaled
     } else {

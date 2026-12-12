@@ -1,9 +1,6 @@
 use super::*;
 
-pub(super) fn build(
-    model: &Rc<RefCell<Model>>,
-    on_queue: impl Fn() + 'static,
-) -> (gtk::Widget, gtk::Stack) {
+pub(super) fn build(model: &Rc<RefCell<Model>>) -> (gtk::Widget, gtk::Stack) {
     let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
     page.style_context().add_class("player-stage");
 
@@ -12,51 +9,13 @@ pub(super) fn build(
     views.set_vhomogeneous(false);
     views.set_transition_type(gtk::StackTransitionType::Crossfade);
     views.set_transition_duration(180);
-    views.set_hexpand(true);
     page.pack_start(&views, true, true, 0);
-    let upcoming = build_upcoming(model, on_queue);
-    upcoming.set_no_show_all(true);
-    page.pack_end(&upcoming, false, false, 0);
-    let refresh_preview = Rc::new({
-        let page = page.downgrade();
-        let views = views.downgrade();
-        let upcoming = upcoming.downgrade();
-        move || {
-            if let (Some(page), Some(views), Some(upcoming)) =
-                (page.upgrade(), views.upgrade(), upcoming.upgrade())
-            {
-                let show = page.allocated_width() >= 820
-                    && page.allocated_height() >= 560
-                    && views.visible_child_name().as_deref() == Some("artwork");
-                if upcoming.is_visible() != show {
-                    upcoming.set_visible(show);
-                }
-            }
-        }
-    });
-    let pending_layout = Rc::new(Cell::new(false));
-    page.connect_size_allocate({
-        let refresh = refresh_preview.clone();
-        move |_, _| {
-            if pending_layout.replace(true) {
-                return;
-            }
-            let pending = pending_layout.clone();
-            let refresh = refresh.clone();
-            glib::idle_add_local_once(move || {
-                pending.set(false);
-                refresh();
-            });
-        }
-    });
-    views.connect_visible_child_name_notify(move |_| refresh_preview());
 
     let artwork = gtk::Overlay::new();
     // The base sets the minimum. The overlay can grow with the available area
     // without making the current artwork size a minimum for the next resize.
     let base = gtk::Box::new(gtk::Orientation::Vertical, 0);
     base.set_height_request(208);
-    theme::attach_cover_glow(&base);
     artwork.add(&base);
     let hero_event = gtk::EventBox::new();
     hero_event.set_visible_window(false);
@@ -85,11 +44,8 @@ pub(super) fn build(
     let sleeve = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     let record = vinyl::build(model);
     record.set_valign(gtk::Align::Center);
-    sleeve.set_halign(gtk::Align::Center);
     sleeve.pack_start(&record, false, false, 0);
     sleeve.pack_start(&cover_frame, false, false, 0);
-    let sleeve_balance = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    sleeve.pack_start(&sleeve_balance, false, false, 0);
     hero.pack_start(&sleeve, false, false, 0);
 
     let details = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -193,12 +149,6 @@ pub(super) fn build(
         let hero = hero.downgrade();
         let cover = cover_frame.downgrade();
         let details = details.downgrade();
-        let title = title.downgrade();
-        let artist = artist.downgrade();
-        let album = album.downgrade();
-        let actions = actions.downgrade();
-        let start = start.downgrade();
-        let hero_event = hero_event.downgrade();
         move |_, allocation| {
             let (Some(hero), Some(cover), Some(details)) =
                 (hero.upgrade(), cover.upgrade(), details.upgrade())
@@ -207,115 +157,27 @@ pub(super) fn build(
             };
             let width = allocation.width();
             let height = allocation.height();
-            let panorama = width >= 1360 && height >= 580;
-            let stacked = width >= 620 && height >= 460 && !panorama;
-            let compact = !stacked && (width < 680 || height < 370);
-            set_style_class(&hero, "stacked-hero", stacked);
-            set_style_class(&hero, "compact-hero", compact);
-            let orientation = if stacked {
-                gtk::Orientation::Vertical
-            } else {
-                gtk::Orientation::Horizontal
-            };
-            if hero.orientation() != orientation {
-                hero.set_orientation(orientation);
-            }
-            let spacing = if panorama {
-                56
-            } else if stacked {
-                16
-            } else if compact {
-                20
-            } else {
-                28
-            };
-            let details_width = if panorama {
-                440
-            } else if stacked {
-                (width - 64).clamp(200, 640)
-            } else {
-                (width / 2).clamp(200, 420)
-            };
-            if details.width_request() != details_width {
-                details.set_width_request(details_width);
-            }
-            if let Some(title) = title.upgrade() {
-                title.set_lines(if stacked { 2 } else { 3 });
-            }
-            if let Some(artist) = artist.upgrade() {
-                artist.set_lines(if stacked { 1 } else { 2 });
-            }
-            let details_height = if stacked { 196 } else { -1 };
-            if details.height_request() != details_height {
-                details.set_height_request(details_height);
-            }
-            if let Some(start) = start.upgrade() {
-                start.set_halign(if stacked {
-                    gtk::Align::Center
-                } else {
-                    gtk::Align::Start
-                });
-            }
-            for label in [title.upgrade(), artist.upgrade(), album.upgrade()]
-                .into_iter()
-                .flatten()
-            {
-                let align = if stacked { 0.5 } else { 0.0 };
-                if label.xalign() != align {
-                    label.set_xalign(align);
-                }
-            }
-            if let Some(actions) = actions.upgrade() {
-                actions.set_halign(if stacked {
-                    gtk::Align::Center
-                } else {
-                    gtk::Align::Start
-                });
-            }
-            let reveal_ratio = if compact { 0.16 } else { 0.24 };
-            let available = if stacked {
-                width - 64
-            } else {
-                width - details_width - spacing - 32
-            };
+            let compact = width < 680 || height < 370;
+            let spacing = if compact { 16 } else { 32 };
+            let details_width = (width * 2 / 5).clamp(180, 360);
+            let available = width - details_width - spacing - 32;
+            let reveal_ratio = if compact { 0.20 } else { 0.33 };
             let edge = (f64::from(available) / (1.0 + reveal_ratio)) as i32;
-            // Reserve a fixed metadata slot so switching to a short title cannot
-            // move or resize the cover. Small windows retain the compact layout.
-            let height_limit = if stacked { height - 240 } else { height - 56 };
-            let edge = edge
-                .min(height_limit)
-                .clamp(112, if stacked || panorama { 384 } else { 280 });
-            if let Some(event) = hero_event.upgrade() {
-                event.set_valign(if stacked {
-                    gtk::Align::Start
-                } else {
-                    gtk::Align::Center
-                });
-                // Anchor using the reserved slot, not the natural height of the
-                // current title/album, so metadata cannot shift the cover.
-                let top = if stacked {
-                    ((height - edge - spacing - 220) / 2).max(16)
-                } else {
-                    0
-                };
-                if event.margin_top() != top {
-                    event.set_margin_top(top);
-                }
-            }
+            let edge = edge.min(height - 44).clamp(112, 376);
             let reveal = (f64::from(edge) * reveal_ratio).round() as i32;
-            let balance = if stacked { reveal } else { 0 };
-            if sleeve_balance.width_request() != balance {
-                sleeve_balance.set_width_request(balance);
-            }
             if record.width_request() != reveal || record.height_request() != edge {
                 record.set_size_request(reveal, edge);
             }
             if cover.width_request() != edge {
                 cover.set_size_request(edge, edge);
             }
+            if details.width_request() != details_width {
+                details.set_width_request(details_width);
+            }
             if hero.spacing() != spacing {
                 hero.set_spacing(spacing);
             }
+            set_style_class(&hero, "compact-hero", compact);
         }
     });
     views.add_named(&artwork, "artwork");
@@ -384,12 +246,8 @@ pub(super) fn build(
                     album.set_visible(!track.album.is_empty());
                 }
                 let lyrics_status = if !track.lyrics.is_empty() {
-                    if state.lyrics_pending.contains(&track.path) {
-                        ("Текст песни", "Уточняем синхронизацию текста")
-                    } else {
-                        ("Текст песни", "Открыть текст песни")
-                    }
-                } else if state.lyrics_pending.contains(&track.path) {
+                    ("Текст песни", "Открыть текст песни")
+                } else if state.lyrics_pending.contains_key(&track.path) {
                     ("Текст песни", "Ищем текст песни")
                 } else if state.lyrics_results.contains_key(&track.path) {
                     ("Нет текста", "Открыть текст песни и повторить поиск")
@@ -438,240 +296,6 @@ pub(super) fn build(
     (page.upcast(), views)
 }
 
-fn build_upcoming(model: &Rc<RefCell<Model>>, on_queue: impl Fn() + 'static) -> gtk::Overlay {
-    let panel = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    panel.style_context().add_class("upcoming-panel");
-    let header = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-    let heading = gtk::Label::new(Some("Дальше в очереди"));
-    heading.set_xalign(0.0);
-    heading.style_context().add_class("upcoming-heading");
-    header.pack_start(&heading, true, true, 0);
-    panel.pack_start(&header, false, false, 0);
-    let list = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    let scroll = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
-    scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
-    scroll.set_min_content_height(72);
-    scroll.set_shadow_type(gtk::ShadowType::None);
-    scroll.style_context().add_class("upcoming-scroll");
-    scroll.add(&list);
-    let pending_cards = Rc::new(Cell::new(false));
-    scroll.connect_size_allocate({
-        let list = list.downgrade();
-        move |scroll, _| {
-            if pending_cards.replace(true) {
-                return;
-            }
-            let pending = pending_cards.clone();
-            let list = list.clone();
-            let scroll = scroll.downgrade();
-            glib::idle_add_local_once(move || {
-                pending.set(false);
-                if let (Some(list), Some(scroll)) = (list.upgrade(), scroll.upgrade()) {
-                    fit_upcoming(&list, scroll.allocated_width());
-                }
-            });
-        }
-    });
-    panel.pack_start(&scroll, false, false, 0);
-    let empty = gtk::Label::new(Some("Следующих треков пока нет"));
-    empty.set_xalign(0.0);
-    empty.style_context().add_class("secondary");
-    empty.set_no_show_all(true);
-    panel.pack_start(&empty, false, false, 0);
-    let mut rows = Vec::new();
-    for _ in 0..6 {
-        let button = gtk::Button::new();
-        button.style_context().add_class("upcoming-row");
-        button.set_width_request(184);
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        let cover = gtk::Stack::new();
-        cover.set_size_request(artwork::QUEUE_THUMB_PIXELS, artwork::QUEUE_THUMB_PIXELS);
-        cover.add_named(
-            &cover_placeholder(artwork::QUEUE_THUMB_PIXELS, 16),
-            "placeholder",
-        );
-        let image = gtk::Image::new();
-        cover.add_named(&image, "image");
-        cover.set_visible_child_name("placeholder");
-        row.pack_start(&cover, false, false, 0);
-        let labels = gtk::Box::new(gtk::Orientation::Vertical, 2);
-        labels.set_valign(gtk::Align::Center);
-        let title = gtk::Label::new(None);
-        title.set_xalign(0.0);
-        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        title.set_max_width_chars(1);
-        title.style_context().add_class("upcoming-title");
-        let artist = gtk::Label::new(None);
-        artist.set_xalign(0.0);
-        artist.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        artist.set_max_width_chars(1);
-        artist.style_context().add_class("upcoming-artist");
-        labels.pack_start(&title, false, false, 0);
-        labels.pack_start(&artist, false, false, 0);
-        row.pack_start(&labels, true, true, 0);
-        button.add(&row);
-        let path: Rc<RefCell<Option<PathBuf>>> = Rc::default();
-        button.connect_clicked({
-            let path = path.clone();
-            let model = model.clone();
-            move |_| {
-                let index = path.borrow().as_ref().and_then(|path| {
-                    model
-                        .borrow()
-                        .tracks
-                        .iter()
-                        .position(|track| &track.path == path)
-                });
-                if let Some(index) = index {
-                    play_index(&model, index);
-                }
-            }
-        });
-        button.show_all();
-        button.set_no_show_all(true);
-        list.pack_start(&button, false, false, 0);
-        rows.push((
-            button,
-            title,
-            artist,
-            cover,
-            image,
-            path,
-            RefCell::new(None),
-        ));
-    }
-    let all = gtk::Button::with_label("Вся очередь");
-    all.style_context().add_class("queue-link");
-    all.set_halign(gtk::Align::Start);
-    all.connect_clicked(move |_| on_queue());
-    header.pack_end(&all, false, false, 0);
-    panel.show_all();
-    let model = model.clone();
-    let updates = model.borrow().updates.clone();
-    updates.listen(&panel, {
-        let panel = panel.downgrade();
-        move || {
-            if !panel.upgrade().is_some_and(|panel| panel.is_mapped()) {
-                return;
-            }
-            let state = model.borrow();
-            let heading_text = if state.shuffle {
-                "В очереди"
-            } else {
-                "Дальше в очереди"
-            };
-            if heading.text() != heading_text {
-                heading.set_text(heading_text);
-            }
-            let next = state
-                .play_next
-                .as_ref()
-                .and_then(|path| state.tracks.iter().position(|track| &track.path == path));
-            let start = state.current.map_or(0, |index| index + 1);
-            let ordered = (start..state.tracks.len()).chain(
-                (0..start.min(state.tracks.len())).filter(|_| state.repeat == 1 || state.shuffle),
-            );
-            let indices: Vec<_> = next
-                .into_iter()
-                .chain(ordered.filter(|index| Some(*index) != next))
-                .filter(|index| Some(*index) != state.current)
-                .take(6)
-                .collect();
-            empty.set_visible(indices.is_empty());
-            let available = 4usize.saturating_sub(state.cover_pending.len());
-            let mut jobs = Vec::new();
-            for ((button, title, artist, cover, image, path, rendered_cover), index) in
-                rows.iter().zip(
-                    indices
-                        .iter()
-                        .copied()
-                        .map(Some)
-                        .chain(std::iter::repeat(None)),
-                )
-            {
-                let Some(index) = index else {
-                    button.hide();
-                    path.replace(None);
-                    continue;
-                };
-                let track = &state.tracks[index];
-                button.show();
-                if title.text() != track.title {
-                    title.set_text(&track.title);
-                }
-                if artist.text() != track.artist {
-                    artist.set_text(&track.artist);
-                }
-                if path.borrow().as_ref() != Some(&track.path) {
-                    path.replace(Some(track.path.clone()));
-                    rendered_cover.take();
-                    cover.set_visible_child_name("placeholder");
-                }
-                let action = format!("Воспроизвести {} — {}", track.title, track.artist);
-                if button.tooltip_text().as_deref() != Some(action.as_str()) {
-                    describe_control(button, &action);
-                }
-                if *rendered_cover.borrow() != track.cover_path {
-                    if let Some(art) =
-                        artwork::get(track.cover_path.as_deref(), false, &state.updates)
-                    {
-                        if let Some(art) = art {
-                            image.set_from_pixbuf(Some(&art.thumb));
-                            cover.set_visible_child_name("image");
-                        } else {
-                            cover.set_visible_child_name("placeholder");
-                        }
-                        rendered_cover.replace(track.cover_path.clone());
-                    }
-                }
-                if jobs.len() < available
-                    && track.cover_path.is_none()
-                    && state.metadata_ready.contains(&track.path)
-                    && !state.cover_pending.contains_key(&track.path)
-                    && !state.cover_attempted.contains(&track.path)
-                {
-                    jobs.push(track.path.clone());
-                }
-                set_style_class(button, "play-next", next == Some(index));
-            }
-            fit_upcoming(&list, scroll.allocated_width());
-            drop(state);
-            for path in jobs {
-                start_cover_job(&model, path);
-            }
-        }
-    });
-    // Keep the shelf's contents out of the minimum size, so it can disappear
-    // when the window shrinks or lyrics need the full reading surface.
-    let preview = gtk::Overlay::new();
-    let base = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    base.set_height_request(132);
-    preview.add(&base);
-    preview.add_overlay(&panel);
-    preview.show_all();
-    preview.hide();
-    preview
-}
-
-fn upcoming_card_width(width: i32, count: usize) -> i32 {
-    let columns = ((width + 8) / 184).max(1).min(count.max(1) as i32);
-    ((width - (columns - 1) * 8) / columns).clamp(176, 320)
-}
-
-fn fit_upcoming(list: &gtk::Box, width: i32) {
-    if width <= 1 {
-        return;
-    }
-    let children = list.children();
-    let count = children.iter().filter(|child| child.is_visible()).count();
-    let width = upcoming_card_width(width, count);
-    for child in children {
-        if child.width_request() != width {
-            child.set_width_request(width);
-        }
-    }
-}
-
 type CoverSurface = Rc<RefCell<Option<artwork::HeroImage>>>;
 
 fn cover_picture() -> (CoverSurface, gtk::DrawingArea) {
@@ -702,16 +326,4 @@ fn cover_picture() -> (CoverSurface, gtk::DrawingArea) {
         glib::Propagation::Proceed
     });
     (surface, area)
-}
-
-#[cfg(test)]
-mod layout_tests {
-    use super::upcoming_card_width;
-    #[test]
-    fn queue_cards_fill_normal_width_without_oversizing_short_queues() {
-        assert_eq!(upcoming_card_width(992, 5) * 5 + 8 * 4, 992);
-        assert!((1600..=1648).contains(&(upcoming_card_width(1648, 5) * 5 + 8 * 4)));
-        assert_eq!(upcoming_card_width(1648, 1), 320);
-        assert!(upcoming_card_width(700, 6) >= 176);
-    }
 }

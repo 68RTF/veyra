@@ -1,50 +1,64 @@
-<h1 align="center">
-  <img src="docs/veyra-logo.svg" alt="Veyra" width="560">
-</h1>
+**English** · [Русский](README.ru.md)
 
-<p align="center">
-  плеер локальной музыки. тексты песен, обложки и немного винила.
-</p>
+# Veyra
 
-<p align="center">
-  <img src="assets/readme-stack.svg" alt="Linux · Rust · GTK 3 · mpv" width="344">
-</p>
+A local music player for Linux. Drop a folder into the queue, open the lyrics and double-click a line to hear it again.
 
-<p align="center">
-  <a href="https://github.com/68RTF/veyra/releases/latest"><b>скачать Veyra</b></a>
-  &nbsp;·&nbsp; <a href="#установка">установка</a>
-  &nbsp;·&nbsp; <a href="#сборка">собрать самому</a>
-</p>
+![Linux · Rust · GTK 3 · mpv](assets/readme-stack.svg)
 
-![Veyra: обложка, пластинка и очередь треков](docs/player.png)
+[Download Veyra 1.1.0](https://github.com/68RTF/veyra/releases/tag/v1.1.0) · [Installation](#installation) · [Build from source](#build-from-source)
 
-## что внутри
+![Veyra playing a track with album art and a vinyl record](docs/player.png)
 
-| <img src="assets/readme-music.svg" width="32" height="32" alt=""><br>музыка | <img src="assets/readme-lyrics.svg" width="32" height="32" alt=""><br>тексты | <img src="assets/readme-album.svg" width="32" height="32" alt=""><br>обложки |
-| --- | --- | --- |
-| локальные файлы, очередь, поиск и перемешивание | текущая строка подсвечивается и следует за музыкой | обложки альбомов и пластинка, которая вращается во время воспроизведения |
+## Installation
 
-скорость, повтор и громкость настраиваются. очередь и настройки сохраняются между запусками.
+Download the package for your distribution and run the matching command from the download directory.
 
-## установка
-
-[готовые пакеты](https://github.com/68RTF/veyra/releases/latest) для x86-64:
-
-| система | команда |
+| Linux distribution | Install on x86-64 |
 | --- | --- |
-| Arch Linux | `sudo pacman -U ./veyra-0.8.0-1-x86_64.pkg.tar.zst` |
-| Ubuntu 24.04 | `sudo apt install ./veyra_0.8.0_ubuntu24.04_amd64.deb` |
-| Debian 13 | `sudo apt install ./veyra_0.8.0_debian13_amd64.deb` |
+| Arch Linux | `sudo pacman -U ./veyra-1.1.0-1-x86_64.pkg.tar.zst` |
+| Ubuntu 24.04 | `sudo apt install ./veyra_1.1.0_ubuntu24.04_amd64.deb` |
+| Debian 13 | `sudo apt install ./veyra_1.1.0_debian13_amd64.deb` |
 
-## сборка
+Open Veyra from your applications menu or run `veyra ~/Music`. Opening another file sends it to the same window. The queue and playback settings survive a restart.
 
-нужны Rust/Cargo, заголовки GTK 3 и `pkg-config`. для работы плеера — mpv, FFmpeg с `ffprobe` и curl.
+## What's new in 1.1.0
+
+Large folders start filling the queue while Veyra reads tags in the background. In a release build under Xvfb, importing 10,000 synthetic WAV paths took **0.41 s**, down from **31.64 s** in the same test before optimization. Both figures are medians of three runs on tmpfs with hard links, a warm OS file cache and an empty Veyra cache. [More results and test commands](CHANGELOG.md)
+
+Enhanced LRC follows individual words, including after a seek or speed change. You can also use regular LRC or plain text. The player preloads the next track for gapless playback, supports ReplayGain by track or album and works with MPRIS desktop controls.
+
+## Lyrics and covers
+
+For `Song.flac`, put `Song.lrc` or `Song.txt` in the same folder. A file you choose in the lyrics view takes priority. Veyra then checks nearby files, embedded lyrics and cached results. If none are available, it sends track details to LRCLIB.
+
+If the lyrics appear late, click `+0.1s`. If they appear early, click `−0.1s`. The middle button resets the adjustment. Veyra saves the adjustment and a copy of your chosen lyrics per track path in `$XDG_DATA_HOME/own-player/lyrics`, normally `~/.local/share/own-player/lyrics`.
+
+Scroll to read ahead. Automatic scrolling resumes after five seconds. The `•••` indicator marks long instrumental breaks.
+
+Veyra picks up nearby and embedded artwork. For optional Yandex Music artwork lookup, export playlist metadata with `ym-export 'PLAYLIST_URL' -o playlist.csv` and select the CSV in Settings. The export contains no audio.
+
+## Shortcuts
+
+| Keys | Action |
+| --- | --- |
+| Space · M | Play or pause · Mute or unmute |
+| ← / → · Shift + ← / → | Seek five seconds · Previous or next track |
+| ↑ / ↓ | Adjust volume by 5% |
+| Ctrl + F or / · Esc | Search the queue · Leave search or close Settings |
+| Ctrl + O · Ctrl + Shift + O | Add files · Add a folder |
+
+## Build from source
+
+Use a current stable Rust toolchain, GTK 3 development files and `pkg-config`. Playback requires mpv. Veyra reads tags with lofty and makes HTTP requests with ureq.
 
 ```sh
 cargo build --release --locked --bins
 ./target/release/veyra
 ```
 
-## лицензия
+The [source archive with Rust dependencies](https://github.com/68RTF/veyra/releases/download/v1.1.0/veyra-1.1.0-source.tar.gz) also supports `cargo build --release --frozen --bins`.
 
-Copyright (C) 2026 68RTF. [GPL-3.0-only](LICENSE). для сторонних компонентов действуют их собственные лицензии.
+## License
+
+Copyright © 2026 68RTF. [GPL-3.0-only](LICENSE). Third-party components retain their own licenses.

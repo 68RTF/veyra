@@ -1,13 +1,16 @@
 [package]
 name = "veyra"
-version = "0.8.0"
+version = "1.1.0"
 edition = "2021"
+description = "Linux music player with timed lyrics, GTK 3 and mpv"
+repository = "https://github.com/68RTF/veyra"
 license = "GPL-3.0-only"
 default-run = "veyra"
 include = [
-    "Cargo.toml", "Cargo.lock", "LICENSE", "README.md", "veyra.desktop",
-    "src/**", "assets/**", "packaging/**", "scripts/*.sh", "scripts/*.py",
-    ".github/workflows/*.yml", "docs/player.png", "docs/veyra-logo.svg", "docs/demo-cover.svg",
+    "src/**", "Cargo.toml", "Cargo.lock", "LICENSE", "README.md", "README.ru.md",
+    "assets/**", "docs/player.png", "veyra.desktop", "examples/bench_scan.rs",
+    "scripts/test-session.sh", "scripts/check-playback.sh",
+    "scripts/bench.sh", "scripts/check-ui.sh", "scripts/check-import.sh",
 ]
 
 [[bin]]
@@ -19,9 +22,16 @@ name = "ym-export"
 path = "src/bin/ym-export.rs"
 
 [dependencies]
+async-channel = "2"
 gtk = "0.18.2"
 glib = "0.18.5"
 libc = "0.2"
+lofty = "0.22"
+mpris-server = "0.11.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-serde_yaml_ng = "0.10.0"
+ureq = { version = "2", default-features = false, features = ["tls", "gzip"] }
+
+[profile.release]
+lto = "thin"
+strip = "symbols"

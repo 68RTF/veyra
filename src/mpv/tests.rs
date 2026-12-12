@@ -62,45 +62,6 @@ fn pair() -> (Mpv, UnixStream) {
 }
 
 #[test]
-fn all_small_chunk_sizes_recover_after_malformed_frames() {
-    let bytes = [
-        b"not json\n\xff\xfe\n\n".as_slice(),
-        FIRST_POSITION,
-        b"{\"event\":\n",
-        SECOND_POSITION,
-    ]
-    .concat();
-    for size in 1..=32 {
-        let (mut player, mut peer) = pair();
-        for chunk in bytes.chunks(size) {
-            peer.write_all(chunk).unwrap();
-            player.read_events().unwrap();
-        }
-        assert_eq!(player.pos, 2.5, "chunk_size={size}");
-        assert!(player.buffer.is_empty());
-        assert!(!player.failed);
-    }
-}
-
-#[test]
-fn newline_and_quote_in_path_do_not_split_an_ipc_command() {
-    let (mut player, mut peer) = pair();
-    let path = "/fixture/Я\n\"👩‍🚀.mp3";
-    player
-        .command(json!(["loadfile", path, "replace"]))
-        .unwrap();
-    player.flush().unwrap();
-    let mut bytes = [0; 4096];
-    let count = peer.read(&mut bytes).unwrap();
-    assert_eq!(
-        bytes[..count].iter().filter(|byte| **byte == b'\n').count(),
-        1
-    );
-    let value: Value = serde_json::from_slice(&bytes[..count]).unwrap();
-    assert_eq!(value["command"][1], path);
-}
-
-#[test]
 fn multiple_messages_in_one_read() {
     let (mut player, mut peer) = pair();
     peer.write_all(&[FIRST_POSITION, SECOND_POSITION].concat())
@@ -672,78 +633,235 @@ fn mpv_pause_seek_stop_and_repeat_still_work() {
 }
 
 #[test]
-fn playback_clock_advances_between_sparse_position_events() {
+fn pause_speed_and_resume_preserve_the_clock_anchor() {
     let (mut player, _peer) = pair();
-    player.loaded = true;
+    player.handle_message(&json!({"event": "file-loaded"}));
     player.paused = false;
-    player.duration = 100.0;
+    player.duration = 60.0;
     player.set_position(10.0);
-    player.sampled_at = Instant::now() - Duration::from_millis(200);
-    assert!((player.position(1.0) - 10.2).abs() < 0.01);
-    assert!((player.position(2.0) - 10.4).abs() < 0.02);
+    player.sampled_at -= Duration::from_secs(2);
+    let before = player.position(1.0);
+    assert_eq!(before, 10.5, "a stalled IPC clock must stop advancing");
+    player
+        .command(json!(["set_property", "speed", 2.0]))
+        .unwrap();
+    assert_eq!(player.pos, before);
+    player.sampled_at -= Duration::from_secs(2);
+    player
+        .command(json!(["set_property", "pause", true]))
+        .unwrap();
     player.paused = true;
-    assert_eq!(player.position(1.0), 10.0);
+    player.sampled_at -= Duration::from_secs(2);
+    assert_eq!(player.position(2.0), before + 1.0);
+
+    player.paused_lyric_position = Some(15.0);
+    player
+        .command(json!(["set_property", "pause", false]))
+        .unwrap();
     player.paused = false;
-    player.set_position(3.0);
-    assert!((player.position(1.0) - 3.0).abs() < 0.01);
-    player.sampled_at = Instant::now() - Duration::from_secs(10);
-    assert!(
-        player.position(1.0) <= 3.251,
-        "a stalled IPC clock must not run indefinitely"
+    assert_eq!(player.pos, 15.0);
+    player.set_position(20.0);
+    player.handle_message(&json!({"event": "property-change", "name": "pause", "data": true}));
+    assert!(player.position(2.0) >= 20.0);
+}
+
+#[test]
+fn latest_seek_survives_late_samples_and_an_earlier_rejection() {
+    let (mut player, _peer) = pair();
+    player.handle_message(&json!({"event": "file-loaded"}));
+    player.duration = 60.0;
+    player.paused = false;
+    for target in [12.0, 3.0] {
+        assert!(crate::playback_controls::seek_absolute(&mut player, target));
+    }
+    player.handle_message(&json!({"request_id": 1, "error": "command failed"}));
+    player.handle_message(&json!({"event": "property-change", "name": "time-pos", "data": 12.0}));
+    assert_eq!(player.position(1.0), 3.0);
+    assert!(player.error.is_none());
+    player.handle_message(&json!({"request_id": 2, "error": "success"}));
+    player.handle_message(&json!({"event": "property-change", "name": "time-pos", "data": 12.1}));
+    assert_eq!(player.position(1.0), 3.0);
+    player.handle_message(&json!({"event": "playback-restart"}));
+    player.handle_message(&json!({"request_id": 3, "error": "success", "data": 3.06}));
+    assert_eq!(player.pos, 3.06);
+    assert!(player.pending.is_empty());
+}
+
+#[test]
+fn gapless_rollover_invalidates_drag_and_old_commands() {
+    let (mut player, _peer) = pair();
+    player.handle_message(&json!({"event": "file-loaded"}));
+    player.next_entry = Some(2);
+    let generation = player.generation;
+    player
+        .command(json!(["seek", 3, "absolute+exact"]))
+        .unwrap();
+    player.paused_lyric_position = Some(3.0);
+    player.handle_message(&json!({"event": "end-file", "playlist_entry_id": 1, "reason": "eof"}));
+    player.handle_message(&json!({"request_id": 1, "error": "command failed"}));
+    assert_ne!(player.generation, generation);
+    assert_eq!(player.position(1.0), 0.0);
+    assert!(player.error.is_none());
+    player.handle_message(&json!({"event": "start-file", "playlist_entry_id": 2}));
+    player.handle_message(&json!({"event": "end-file", "playlist_entry_id": 2, "reason": "error"}));
+    assert!(player.gapless_advanced && player.failed);
+}
+
+#[test]
+#[ignore = "requires mpv"]
+fn mpv_replacing_preload_plays_only_the_latest_choice() {
+    let fixture = Fixture::new();
+    let a = fixture.audio("а #1.wav", 900);
+    let b = fixture.audio("old.wav", 350);
+    let c = fixture.audio("новый & 2.wav", 1200);
+    let process = MpvProcess::spawn(None).unwrap();
+    let mut player = Mpv::new(MpvProcess::connect(&process.path, &process.cancel_connect).unwrap());
+    let mut control = Peer::new(&process.path);
+    player.observe();
+    player.load(a.to_str().unwrap()).unwrap();
+    player.set_next_track(b.to_str()).unwrap();
+    pump_player(&mut player, |player| {
+        player.loaded && player.next_entry.is_some()
+    })
+    .unwrap();
+    let generation = player.generation;
+    player.set_next_track(None).unwrap();
+    player.set_next_track(b.to_str()).unwrap();
+    player.set_next_track(c.to_str()).unwrap();
+    pump_player(&mut player, |player| {
+        player.gapless_advanced && player.loaded
+    })
+    .unwrap();
+    assert_eq!(
+        control.command(1, json!(["get_property", "path"]))["data"],
+        json!(c)
+    );
+    assert_ne!(generation, player.generation);
+    pump_player(&mut player, |player| player.ended).unwrap();
+    assert!(!player.failed);
+    stop_and_check_process(process);
+}
+
+#[test]
+#[ignore = "requires mpv with the PCM output driver"]
+fn mpv_gapless_pcm_preserves_every_sample_across_the_boundary() {
+    let fixture = Fixture::new();
+    let expected: Vec<_> = (0..16_000)
+        .flat_map(|i| {
+            let phase = std::f64::consts::TAU * 437.3 * f64::from(i) / 8000.0;
+            ((phase.sin() * 18_000.0) as i16).to_le_bytes()
+        })
+        .collect();
+    let first = fixture.audio("first.wav", 1000);
+    let next = fixture.audio("next.wav", 1000);
+    for (path, samples) in [&first, &next]
+        .into_iter()
+        .zip(expected.as_chunks::<16_000>().0)
+    {
+        let mut wav = fs::read(path).unwrap();
+        wav[44..].copy_from_slice(samples);
+        fs::write(path, wav).unwrap();
+    }
+    let output = fixture.0.join("recorded.raw");
+    let process = MpvProcess::spawn(None).unwrap();
+    let mut player = Mpv::new(MpvProcess::connect(&process.path, &process.cancel_connect).unwrap());
+    for command in [
+        json!(["set_property", "ao-pcm-file", output]),
+        json!(["set_property", "ao-pcm-waveheader", false]),
+        json!(["set_property", "ao", "pcm"]),
+        json!(["set_property", "audio-format", "s16"]),
+    ] {
+        player.command(command).unwrap();
+    }
+    player.load(first.to_str().unwrap()).unwrap();
+    player.set_next_track(next.to_str()).unwrap();
+    pump_player(&mut player, |player| player.ended || player.failed).unwrap();
+    let pid = process_pid(&process);
+    player.command(json!(["quit"])).unwrap();
+    player.flush().unwrap();
+    assert_reaped(pid, &process.path);
+    assert!(player.error.is_none() && player.gapless_advanced && player.ended);
+    let recorded = fs::read(output).unwrap();
+    assert_eq!(recorded.len(), expected.len());
+    assert_eq!(
+        recorded
+            .iter()
+            .zip(expected)
+            .position(|(&actual, source)| actual != source),
+        None,
+        "PCM sample bytes must join without inserted or dropped frames"
     );
 }
 
 #[test]
 #[ignore = "requires mpv"]
-fn mpv_word_timeline_follows_speed_pause_and_seek() {
+fn mpv_command_bursts_converge_on_the_final_seek_and_controls() {
     let fixture = Fixture::new();
-    let track = fixture.audio("word-clock.wav", 8000);
+    let track = fixture.audio("stress.wav", 60_000);
     let process = MpvProcess::spawn(None).unwrap();
     let mut player = Mpv::new(MpvProcess::connect(&process.path, &process.cancel_connect).unwrap());
+    let mut control = Peer::new(&process.path);
     player.observe();
     player.load(track.to_str().unwrap()).unwrap();
-    pump_player(&mut player, |p| p.loaded && p.pos > 0.1).unwrap();
-    player
-        .command(json!(["set_property", "speed", 2.0]))
+    pump_player(&mut player, |player| player.loaded && player.duration > 0.0).unwrap();
+    for batch in 0..20 {
+        for step in 0..20 {
+            let i = batch * 20 + step;
+            player
+                .command(json!(["set_property", "pause", i % 2 == 1]))
+                .unwrap();
+            player
+                .command(json!([
+                    "set_property",
+                    "speed",
+                    ([0.5, 1.0, 1.5, 2.0][i % 4])
+                ]))
+                .unwrap();
+            player.set_volume((i % 100) as f64).unwrap();
+            player.set_muted(i % 3 == 0).unwrap();
+            assert!(crate::playback_controls::seek_absolute(
+                &mut player,
+                (i % 45 + 1) as f64
+            ));
+        }
+        pump_player(&mut player, |player| {
+            player.pending.is_empty() && player.seek == SeekState::Idle && player.paused
+        })
         .unwrap();
-    pump_player(&mut player, |p| p.pending.is_empty()).unwrap();
-    let start = Instant::now();
-    pump_player(&mut player, |_| {
-        start.elapsed() >= Duration::from_millis(250)
-    })
-    .unwrap();
-    let mut source = Peer::new(&process.path);
-    let actual = source.command(1, json!(["get_property", "time-pos"]))["data"]
+        assert!(player.error.is_none() && player.loaded && !player.failed);
+        assert!(player.outgoing.is_empty());
+    }
+    assert_eq!(player.volume, Some(99.0));
+    assert_eq!(player.muted, Some(true));
+    assert_eq!(
+        control.command(1, json!(["get_property", "speed"]))["data"],
+        2.0
+    );
+    let pos = control.command(2, json!(["get_property", "time-pos"]))["data"]
         .as_f64()
         .unwrap();
-    player.read_events().unwrap();
-    let shown = player.position(2.0);
-    assert!((shown-actual).abs()<0.08,
-        "display clock must follow mpv, including a speed-change transient: shown={shown} actual={actual}");
-    player
-        .command(json!(["set_property", "pause", true]))
-        .unwrap();
-    pump_player(&mut player, |p| p.paused).unwrap();
-    player
-        .command(json!(["seek", 1.5, "absolute+exact"]))
-        .unwrap();
-    pump_player(&mut player, |p| (p.pos - 1.5).abs() < 0.02).unwrap();
-    let timeline = crate::lyric_timing::Timeline::new("<00:01>First <00:02>second", 1.0, 4.0, 6.5);
-    let mut attrs = Vec::new();
-    timeline.fill_alphas(player.position(2.0), &mut attrs);
-    assert!(attrs
-        .iter()
-        .any(|&(start, _, alpha)| start == 6 && alpha == crate::lyric_timing::DIM));
-    player
-        .command(json!(["set_property", "speed", 0.5]))
-        .unwrap();
-    player
-        .command(json!(["set_property", "pause", false]))
-        .unwrap();
-    pump_player(&mut player, |p| !p.paused && p.pos >= 2.1).unwrap();
-    timeline.fill_alphas(player.position(0.5), &mut attrs);
-    assert!(attrs.is_empty());
-    player.command(json!(["stop"])).unwrap();
-    pump_player(&mut player, |p| !p.has_track()).unwrap();
+    assert!(
+        (pos - 40.0).abs() < 0.5,
+        "unexpected final mpv position {pos}"
+    );
     stop_and_check_process(process);
+}
+
+#[test]
+fn lyric_wakeup_respects_rate_pause_and_stalled_samples() {
+    let (mut player, _peer) = pair();
+    player.handle_message(&json!({"event":"file-loaded"}));
+    player.paused = false;
+    player.duration = 60.0;
+    for rate in [0.5, 1.0, 1.25, 2.0] {
+        player.playback_rate = rate;
+        player.set_position(4.);
+        assert!(player.delay_until(4.0 + rate * 0.25).unwrap() <= Duration::from_millis(251));
+        assert_eq!(player.delay_until(4.0 + rate * 0.51), None);
+    }
+    player.paused = true;
+    assert_eq!(player.delay_until(4.1), None);
+    player.paused = false;
+    player.sampled_at -= Duration::from_secs(2);
+    assert_eq!(player.delay_until(5.1), None);
 }

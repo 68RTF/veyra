@@ -2,8 +2,9 @@
 Type=Application
 Name=Veyra
 Comment=Локальный музыкальный плеер
-Exec=veyra
+Exec=veyra %F
 Icon=veyra
 Terminal=false
 Categories=AudioVideo;Audio;Music;Player;
+MimeType=audio/mpeg;audio/flac;audio/ogg;audio/wav;audio/mp4;audio/aac;audio/x-opus+ogg;audio/x-wav;
 StartupNotify=true

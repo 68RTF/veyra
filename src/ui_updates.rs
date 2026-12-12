@@ -1,8 +1,8 @@
 use gtk::prelude::*;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     rc::{Rc, Weak},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 type Listener = RefCell<Box<dyn FnMut()>>;
@@ -12,7 +12,8 @@ type Listener = RefCell<Box<dyn FnMut()>>;
 #[derive(Default)]
 pub(super) struct UiUpdates {
     listeners: RefCell<Vec<Weak<Listener>>>,
-    pending: RefCell<Option<(glib::SourceId, Duration)>>,
+    pending: RefCell<Option<(glib::SourceId, Instant)>>,
+    suspended: Cell<bool>,
 }
 
 impl UiUpdates {
@@ -20,22 +21,30 @@ impl UiUpdates {
         self.schedule(Duration::from_millis(16));
     }
 
-    pub fn request_layout(self: &Rc<Self>) {
-        self.schedule(Duration::ZERO);
-    }
-
     pub fn request_progress(self: &Rc<Self>) {
         self.schedule(Duration::from_millis(65));
     }
 
-    fn schedule(self: &Rc<Self>, delay: Duration) {
-        if self.listeners.borrow().is_empty() {
+    pub fn suspend(self: &Rc<Self>, suspended: bool) {
+        self.suspended.set(suspended);
+        if suspended {
+            if let Some((source, _)) = self.pending.take() {
+                source.remove();
+            }
+        } else {
+            self.schedule(Duration::ZERO);
+        }
+    }
+
+    pub fn schedule(self: &Rc<Self>, delay: Duration) {
+        if self.suspended.get() || self.listeners.borrow().is_empty() {
             return;
         }
         let mut pending = self.pending.borrow_mut();
+        let deadline = Instant::now() + delay;
         if pending
             .as_ref()
-            .is_some_and(|(_, scheduled)| delay >= *scheduled)
+            .is_some_and(|(_, scheduled)| deadline >= *scheduled)
         {
             return;
         }
@@ -61,15 +70,11 @@ impl UiUpdates {
             }
         };
         let source = if delay.is_zero() {
-            // Rebind the scroll window before GTK allocates and paints the next frame.
-            glib::idle_add_local_full(glib::Priority::HIGH_IDLE, move || {
-                dispatch();
-                glib::ControlFlow::Break
-            })
+            glib::idle_add_local_once(dispatch)
         } else {
             glib::timeout_add_local_once(delay, dispatch)
         };
-        *pending = Some((source, delay));
+        *pending = Some((source, deadline));
     }
 
     pub fn listen(

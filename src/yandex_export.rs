@@ -1,44 +1,20 @@
+use crate::http;
 use serde_json::{json, Value};
-use std::ffi::OsString;
-use std::fs::{self, File};
-use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::fs;
+use std::path::PathBuf;
+use std::time::Duration;
 
-fn parse_args(args: &[OsString]) -> Result<(&str, Option<PathBuf>), String> {
-    const USAGE: &str = "Использование: ym-export PLAYLIST_URL [-o FILE.csv|FILE.json]";
-    let Some((url, options)) = args.split_first() else {
-        return Err(USAGE.into());
-    };
-    let output = match options {
-        [] => None,
-        [flag] if flag == "-o" || flag == "--output" => {
-            return Err(format!(
-                "После {} укажи путь к файлу. {USAGE}",
-                flag.to_string_lossy()
-            ));
-        }
-        [flag, path] if flag == "-o" || flag == "--output" => {
-            if path.is_empty() || path == "-o" || path == "--output" {
-                return Err(format!(
-                    "После {} укажи путь к файлу. {USAGE}",
-                    flag.to_string_lossy()
-                ));
-            }
-            Some(PathBuf::from(path))
-        }
-        _ => return Err(USAGE.into()),
-    };
-    let url = url
-        .to_str()
-        .ok_or("Ссылка на плейлист должна быть в UTF-8.")?;
-    Ok((url, output))
-}
+const MAX_PLAYLIST_BYTES: usize = 16 * 1024 * 1024;
 
-pub fn run(args: &[OsString]) -> Result<(), String> {
-    let (playlist_url, output_arg) = parse_args(args)?;
+pub fn run(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err("Использование: ym-export PLAYLIST_URL [-o FILE.csv|FILE.json]".into());
+    }
+    let playlist_url = &args[0];
+    let output_arg = args
+        .windows(2)
+        .find(|pair| pair[0] == "-o" || pair[0] == "--output")
+        .map(|pair| PathBuf::from(&pair[1]));
     let after = playlist_url
         .split_once("/playlists/")
         .map(|(_, tail)| tail)
@@ -48,18 +24,15 @@ pub fn run(args: &[OsString]) -> Result<(), String> {
         return Err("В ссылке нет идентификатора плейлиста.".into());
     }
     let api = format!("https://api.music.yandex.net/playlist/{playlist_id}");
-    let response = Command::new("curl")
-        .args(["-fsSL", "--max-time", "25", &api])
-        .output()
-        .map_err(|e| format!("Не удалось запустить curl: {e}"))?;
-    if !response.status.success() {
+    let response = http::get(&api, &[], Some(Duration::from_secs(25)), MAX_PLAYLIST_BYTES)
+        .map_err(|e| format!("Не удалось обратиться к API Яндекс Музыки: {e}"))?;
+    if response.status != 200 {
         return Err(format!(
-            "API Яндекс Музыки вернул {}: {}",
-            response.status,
-            String::from_utf8_lossy(&response.stderr).trim()
+            "API Яндекс Музыки вернул HTTP {}.",
+            response.status
         ));
     }
-    let data: Value = serde_json::from_slice(&response.stdout)
+    let data: Value = serde_json::from_slice(&response.body)
         .map_err(|e| format!("Не удалось прочитать ответ Яндекс Музыки: {e}"))?;
     let playlist = data.get("result").unwrap_or(&data);
     let title = playlist["title"].as_str().unwrap_or("yandex-playlist");
@@ -128,7 +101,10 @@ pub fn run(args: &[OsString]) -> Result<(), String> {
             .collect();
         PathBuf::from(format!("{}.csv", safe.trim_matches('_')))
     });
-    let result = if output
+    if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    if output
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
@@ -138,9 +114,12 @@ pub fn run(args: &[OsString]) -> Result<(), String> {
             "position": row[0].parse::<usize>().unwrap_or(0), "title": row[1], "artists": row[2], "album": row[3],
             "duration_seconds": row[4].parse::<f64>().ok(), "track_id": row[5], "album_id": row[6], "url": row[7]
         })).collect();
-        let json = serde_json::to_vec_pretty(&json!({"playlist": title, "tracks": objects}))
-            .map_err(|e| e.to_string())?;
-        write_export(&output, |file| file.write_all(&json))
+        fs::write(
+            &output,
+            serde_json::to_vec_pretty(&json!({"playlist": title, "tracks": objects}))
+                .map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
     } else {
         let mut csv = String::from(
             "\u{feff}position,title,artists,album,duration_seconds,track_id,album_id,url\n",
@@ -154,9 +133,8 @@ pub fn run(args: &[OsString]) -> Result<(), String> {
             );
             csv.push('\n');
         }
-        write_export(&output, |file| file.write_all(csv.as_bytes()))
-    };
-    result.map_err(|error| format!("Не удалось записать {}: {error}", output.display()))?;
+        fs::write(&output, csv).map_err(|e| e.to_string())?;
+    }
     println!(
         "Сохранено треков: {}. Плейлист: «{}». Файл: {}",
         rows.len(),
@@ -164,48 +142,6 @@ pub fn run(args: &[OsString]) -> Result<(), String> {
         output.display()
     );
     Ok(())
-}
-
-fn write_export(output: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
-    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-    let parent = output
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let mode = match fs::symlink_metadata(output) {
-        Ok(metadata) if metadata.is_file() => metadata.permissions().mode() & 0o777,
-        Ok(_) => 0o666,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => 0o666,
-        Err(error) => return Err(error),
-    };
-    let (temporary, mut file) = loop {
-        let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-        let path = parent.join(format!(".veyra-export-{}-{id}.tmp", std::process::id()));
-        // A caller can choose any filename, including one in the temporary namespace.
-        if path.file_name() == output.file_name() {
-            continue;
-        }
-        match File::options()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .open(&path)
-        {
-            Ok(file) => break (path, file),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    };
-    let result = write(&mut file).and_then(|()| file.sync_all());
-    drop(file);
-    // Rename is the commit point. The file contents are synced, but without
-    // syncing the parent directory the rename may be lost after a power failure.
-    let result = result.and_then(|()| fs::rename(&temporary, output));
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
 }
 
 fn value_string(value: &Value) -> String {
@@ -221,75 +157,5 @@ fn csv_field(value: &str) -> String {
         format!("\"{}\"", value.replace('"', "\"\""))
     } else {
         value.to_string()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::os::unix::ffi::OsStringExt;
-
-    #[test]
-    fn output_flag_requires_a_path() {
-        for flag in ["-o", "--output"] {
-            let args = ["https://example.invalid/playlists/1", flag].map(OsString::from);
-            let error = run(&args).unwrap_err();
-            assert!(error.contains(&format!("После {flag} укажи путь к файлу.")));
-        }
-    }
-
-    #[test]
-    fn output_path_can_be_non_utf8_but_url_cannot() {
-        let path = OsString::from_vec(b"export-\xff.json".to_vec());
-        let mut args = [
-            OsString::from("https://example.invalid/playlists/1"),
-            OsString::from("--output"),
-            path.clone(),
-        ];
-        assert_eq!(
-            parse_args(&args).unwrap().1,
-            Some(PathBuf::from(path.clone()))
-        );
-        args[0] = path;
-        assert!(parse_args(&args).unwrap_err().contains("UTF-8"));
-    }
-
-    #[test]
-    fn atomic_export_keeps_old_file_and_cleans_up_after_a_partial_write() {
-        struct Fixture(PathBuf);
-        impl Drop for Fixture {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-        let directory =
-            std::env::temp_dir().join(format!("veyra-export-test-{}", std::process::id()));
-        fs::create_dir(&directory).unwrap();
-        let fixture = Fixture(directory);
-        let output = fixture.0.join("playlist.csv");
-        fs::write(&output, b"previous export").unwrap();
-        fs::set_permissions(&output, fs::Permissions::from_mode(0o600)).unwrap();
-
-        let error = write_export(&output, |file| {
-            file.write_all(b"partial export")?;
-            assert_eq!(fs::read(&output)?, b"previous export");
-            Err(io::Error::other("write failed"))
-        })
-        .unwrap_err();
-        assert_eq!(error.to_string(), "write failed");
-        assert_eq!(fs::read(&output).unwrap(), b"previous export");
-        assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 1);
-
-        write_export(&output, |file| file.write_all(b"complete export")).unwrap();
-        assert_eq!(fs::read(&output).unwrap(), b"complete export");
-        assert_eq!(
-            fs::metadata(&output).unwrap().permissions().mode() & 0o077,
-            0
-        );
-        let directory = fixture.0.join("directory.json");
-        fs::create_dir(&directory).unwrap();
-        assert!(write_export(&directory, |file| file.write_all(b"new data")).is_err());
-        assert!(directory.is_dir());
-        assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 2);
     }
 }

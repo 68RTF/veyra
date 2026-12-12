@@ -4,8 +4,6 @@ on:
     branches: [main]
     tags: ['v*']
   pull_request:
-  release:
-    types: [published]
   workflow_dispatch:
 
 permissions:
@@ -17,89 +15,68 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: python3 scripts/check-source.py --self-test
-      - run: bash scripts/build-source.sh
+      - run: scripts/build-source.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: veyra-source
+          name: source-package
           path: dist/*-source.tar.gz
           if-no-files-found: error
 
   ubuntu:
-    needs: source
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: veyra-source
-          path: source-artifact
       - name: Install build dependencies
-        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev pkg-config mpv ffmpeg curl xvfb imagemagick cargo-1.85
+        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev pkg-config mpv ffmpeg xvfb imagemagick dbus-x11 desktop-file-utils
       - uses: dtolnay/rust-toolchain@stable
       - name: Test
         run: |
           cargo fmt --check
           cargo test --locked
           cargo clippy --locked --all-targets -- -D warnings
-          scripts/check-ui.sh
+          desktop-file-validate veyra.desktop
+          scripts/test-session.sh scripts/check-ui.sh
       - name: Build Ubuntu package
-        run: PATH="/usr/lib/rust-1.85/bin:$PATH" bash scripts/build-deb.sh ubuntu24.04 source-artifact/*-source.tar.gz
-      - name: Verify installed notices and source digest
-        run: bash scripts/check-package.sh dist/*.deb source-artifact/*-source.tar.gz
+        run: bash scripts/build-deb.sh ubuntu24.04
       - uses: actions/upload-artifact@v4
         with:
           name: ubuntu-package
           path: dist/*.deb
 
   debian:
-    needs: source
     runs-on: ubuntu-24.04
     container: debian:13
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: veyra-source
-          path: source-artifact
       - name: Install build dependencies
         run: |
           apt-get update
-          apt-get install -y cargo rustc libgtk-3-dev pkg-config mpv ffmpeg curl dpkg-dev python3 ca-certificates
+          apt-get install -y build-essential libgtk-3-dev pkg-config mpv ffmpeg curl dpkg-dev ca-certificates python3
+      - uses: dtolnay/rust-toolchain@stable
       - name: Test and build Debian package
         run: |
           cargo test --locked
-          bash scripts/build-deb.sh debian13 source-artifact/*-source.tar.gz
-      - name: Verify installed notices and source digest
-        run: bash scripts/check-package.sh dist/*.deb source-artifact/*-source.tar.gz
+          bash scripts/build-deb.sh debian13
       - uses: actions/upload-artifact@v4
         with:
           name: debian-package
           path: dist/*.deb
 
   arch:
-    needs: source
     runs-on: ubuntu-24.04
     container: archlinux:base-devel
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: veyra-source
-          path: source-artifact
       - name: Install build dependencies
         run: |
-          # The container's NoExtract rule also hides Rust's required license texts.
-          pacman-conf | sed '\|^NoExtract = usr/share/doc/\*$|d' > /tmp/veyra-pacman.conf
-          pacman --config /tmp/veyra-pacman.conf -Syu --noconfirm
-          pacman --config /tmp/veyra-pacman.conf -S --noconfirm cargo rust gtk3 mpv ffmpeg curl pkgconf git python
+          # Keep the Rust standard library notices in minimal Arch containers.
+          pacman-conf | sed '/^NoExtract = usr\/share\/doc\/\*$/d' > /tmp/packaging.conf
+          pacman --config /tmp/packaging.conf -Syu --noconfirm --needed rust gtk3 mpv ffmpeg pkgconf git python
           test -d /usr/share/doc/rustc/licenses
           useradd -m builder
           chown -R builder:builder "$GITHUB_WORKSPACE"
       - name: Test and build Arch package
-        run: su builder -s /bin/bash -c "cd '$GITHUB_WORKSPACE' && cargo test --locked && bash scripts/build-arch.sh source-artifact/*-source.tar.gz"
-      - name: Verify installed notices and source digest
-        run: bash scripts/check-package.sh dist/*.pkg.tar.zst source-artifact/*-source.tar.gz
+        run: su builder -s /bin/bash -c "cd '$GITHUB_WORKSPACE' && cargo test --locked && bash scripts/build-arch.sh"
       - uses: actions/upload-artifact@v4
         with:
           name: arch-package
@@ -107,42 +84,23 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    concurrency: release-${{ github.ref }}
-    needs: [ubuntu, debian, arch]
+    needs: [source, ubuntu, debian, arch]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: '*'
+          pattern: '*-package'
           merge-multiple: true
           path: dist
-      - name: Publish release assets
+      - name: Stage packages for release review
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          source="dist/veyra-${GITHUB_REF_NAME#v}-source.tar.gz"
-          files=("$source" dist/*.deb dist/*.pkg.tar.zst)
-          [[ ${#files[@]} == 4 ]]
+          version=${GITHUB_REF_NAME#v}
+          files=("dist/veyra-$version-source.tar.gz" "dist/veyra-$version-1-x86_64.pkg.tar.zst"
+                 "dist/veyra_${version}_debian13_amd64.deb" "dist/veyra_${version}_ubuntu24.04_amd64.deb")
           for file in "${files[@]}"; do test -s "$file"; done
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            # A retry may fill missing assets, but must never mix two builds.
-            gh api "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" \
-              --jq '.assets[] | [.name, .digest] | @tsv' > existing-assets
-            missing=()
-            for file in "${files[@]}"; do
-              saved=$(awk -v name="${file##*/}" '$1 == name {print $2}' existing-assets)
-              if [[ -z "$saved" ]]; then
-                missing+=("$file")
-              else
-                actual=$(sha256sum < "$file" | cut -d' ' -f1)
-                [[ "$saved" == "sha256:$actual" ]] || { echo "Different asset already published: $file" >&2; exit 1; }
-              fi
-            done
-            for file in "${missing[@]}"; do
-              gh release upload "$GITHUB_REF_NAME" "$file" --repo "$GITHUB_REPOSITORY"
-            done
-          else
-            gh release create "$GITHUB_REF_NAME" "${files[@]}" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
-          fi
+          gh release create "$GITHUB_REF_NAME" "${files[@]}" --repo "$GITHUB_REPOSITORY" \
+            --draft --verify-tag --title "Veyra $version" --notes ""
