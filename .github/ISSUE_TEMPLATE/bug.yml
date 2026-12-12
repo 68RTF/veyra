@@ -1,0 +1,35 @@
+name: Bug report · Ошибка
+description: Help reproduce a problem in Veyra. Можно писать по-русски.
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Veyra version or commit
+      placeholder: 1.1.0
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Linux distribution and installation method
+      placeholder: Ubuntu 24.04, .deb
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can I reproduce it?
+      description: Include the file format. For lyrics, mention the source, playback speed and any timing adjustment.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What happened? What did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Additional details
+      description: For playback issues, include the first line of `mpv --version`. Remove personal paths, private links and account details before attaching logs or screenshots.

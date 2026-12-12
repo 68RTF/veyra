@@ -8,7 +8,8 @@ license = "GPL-3.0-only"
 default-run = "veyra"
 include = [
     "src/**", "Cargo.toml", "Cargo.lock", "LICENSE", "README.md", "README.ru.md",
-    "assets/**", "docs/player.png", "veyra.desktop", "examples/bench_scan.rs",
+    "CHANGELOG.md", "CONTRIBUTING.md", "assets/*.svg",
+    "docs/player.png", "docs/lyrics.png", "docs/queue.png", "veyra.desktop", "examples/bench_scan.rs",
     "scripts/test-session.sh", "scripts/check-playback.sh",
     "scripts/bench.sh", "scripts/check-ui.sh", "scripts/check-import.sh",
 ]

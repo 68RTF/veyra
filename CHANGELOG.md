@@ -18,28 +18,23 @@
 
 ### Measurements
 
-These comparisons use the same local development snapshot before and after optimization. The previous public release was 0.8.0. It was not the benchmark baseline.
+The baseline was a local build before optimization. The previous public release was 0.8.0.
 
-| GTK queue import | Before | After |
-| --- | ---: | ---: |
-| 1,000 WAV paths | 3.38 s | 0.177 s |
-| 10,000 WAV paths | 31.638 s | 0.410 s |
+**Queue import.** Median of three release runs per build on an Intel Core i5-13420H. GTK ran under Xvfb at 900 × 620 with playback disabled. Each run started with an empty Veyra cache and a warm OS file cache. The test used hard links to synthetic 8 kHz WAV files on tmpfs.
 
-Medians of three release runs on an Intel Core i5-13420H under Xvfb. The test uses hard links to synthetic WAV files on tmpfs, a warm OS file cache and an empty application cache. It waits for the first page and all metadata, then allows 60 ms for events and flushes the session. Playback is disabled. Disk speed and file contents affect real libraries.
+| WAV paths | First page, before → after | Full import, before → after |
+| ---: | ---: | ---: |
+| 100 | 185 → 80 ms | 565 → 142 ms |
+| 1,000 | 217 → 110 ms | 3,380 → 177 ms |
+| 10,000 | 241 → 108 ms | 31,638 → 410 ms |
 
-In a separate GTK test at 2× playback, the player displayed 30 of 30 word changes, up from 24. The 95th percentile delay among displayed changes fell from 88.3 to 4.3 ms on the track timeline. The test measures label changes against the interpolated mpv position, with a null audio output. It does not measure speaker or display latency.
+The first page holds up to 120 tracks. Full import includes that page, all metadata, 60 ms for pending events and a session flush. A library of distinct files on disk can take longer.
 
-On 100,000 mixed WAV, MP3 and FLAC paths, repeat reads of cached tracks took 911 ms, up from 768 ms. The current reader also checks cached timing data and looks for manual lyrics in both storage locations.
+**Word timing.** At 2× speed, GTK registered 30 of 30 word changes, up from 24. The 95th percentile delay for observed changes fell from 88.3 to 4.3 ms on the track timeline. Each build ran once in debug mode under Xvfb with words spaced 120 ms apart. The test compares GTK label changes with the interpolated mpv position using null audio output. It excludes speaker and display latency.
 
-Run the checks from the repository root with Rust, GTK 3 development files, mpv, Python 3, FFmpeg, ImageMagick, D-Bus and Xvfb installed.
+**Cache reads.** In a separate test of 100,000 WAV, MP3 and FLAC paths, the median time for repeat reads increased from 768 to 911 ms. Both builds ran three times on the same logical CPU with a warm OS cache on tmpfs. The reader now validates timing data and checks both locations for manually selected lyrics.
 
-```sh
-cargo test --locked
-scripts/check-ui.sh
-scripts/check-ui.sh gtk_word_timing
-scripts/check-import.sh 10000
-scripts/bench.sh
-```
+[Run the checks](CONTRIBUTING.md#measurements) · [Download 1.1.0](https://github.com/68RTF/veyra/releases/tag/v1.1.0)
 
 ## [0.8.0](https://github.com/68RTF/veyra/releases/tag/v0.8.0) · 2026-11-19
 

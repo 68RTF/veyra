@@ -1,0 +1,17 @@
+name: Feature request · Предложение
+description: Suggest a change to Veyra. Можно писать по-русски.
+body:
+  - type: textarea
+    id: use-case
+    attributes:
+      label: What are you trying to do?
+      description: Walk through one example and explain where you get stuck.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would you change?
+      description: Describe how you would use it in the player.
+    validations:
+      required: true

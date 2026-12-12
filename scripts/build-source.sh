@@ -8,12 +8,12 @@ mkdir -p dist
 work=$(mktemp -d dist/.pack-XXXXXXXX)
 trap 'rm -rf -- "$work"' EXIT
 mkdir -p "$work/$name"/{.cargo,docs,.github}
-cp Cargo.toml Cargo.lock README.md README.ru.md CHANGELOG.md LICENSE veyra.desktop "$work/$name"
-cp docs/player.png "$work/$name/docs/"
-cp --parents src/*.rs src/bin/*.rs src/mpv/*.rs src/style.css assets/*.svg \
+cp Cargo.toml Cargo.lock README.md README.ru.md CHANGELOG.md CONTRIBUTING.md LICENSE veyra.desktop "$work/$name"
+cp docs/{player,lyrics,queue}.png "$work/$name/docs/"
+cp --parents src/*.rs src/bin/*.rs src/mpv/*.rs src/style.css assets/*.svg assets/social-preview.png \
   examples/bench_scan.rs scripts/*.sh scripts/package-notices.py \
   packaging/arch/PKGBUILD packaging/licenses/lofty-rs/LICENSE-* \
-  .github/workflows/build.yml "$work/$name/"
+  .github/workflows/build.yml .github/ISSUE_TEMPLATE/{bug,feature}.yml "$work/$name/"
 (
   cd "$work/$name"
   cargo vendor --locked --versioned-dirs vendor > .cargo/config.toml
