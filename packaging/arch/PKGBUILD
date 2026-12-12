@@ -9,7 +9,8 @@ license=('GPL-3.0-only')
 depends=('gtk3' 'mpv')
 conflicts=('own-player')
 makedepends=('cargo' 'pkgconf' 'python')
-options=('!debug')
+# Keep native ring objects readable by the Rust linker. Cargo handles thin LTO.
+options=('!debug' '!lto')
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
 sha256sums=('SKIP')
 
